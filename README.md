@@ -54,13 +54,12 @@ Settings also has style, aspect ratio, color scheme, frame rate, particles, and 
 
 ## Share with another computer
 
-The node host runs the visualizer. The other computer can open that skyline.
+The node host gathers the node data and shares it over your local network. The other computer can run the visualizer using this local stream of data.
 
 1. Start Node Visualizer on the node host.
 2. On that host, open **Settings** and find the share address and password.
 3. On the other computer, choose **Local network PC**, enter that address and password, then click **Connect**.
-
-A browser on the home network can also open the share address and enter the password. The node host itself does not need a password. Do not open this page to the internet. The node token stays on the node host.
+(You DO NOT need to have the Node Visualizer app installed on the visualizer PC in this setup. You can simply open the URL provided by the host PC and enter the password. But using the visualizer as your desktop background or using 'start on startup' will require having the app installed)
 
 ## InfoPanel
 
