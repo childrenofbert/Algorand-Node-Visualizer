@@ -6,14 +6,18 @@ This process must never change, lock, or compete with algod.
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import re
+import secrets
 import socket
 import threading
 import time
 import urllib.error
 import urllib.request
+from http.cookies import SimpleCookie
+from urllib.parse import parse_qs
 from collections import deque
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -25,6 +29,7 @@ DATA_DIR = Path("/usr/share/func/algorand")
 LOG_PATH = DATA_DIR / "node.log"
 SNAPSHOT_PATH = Path.home() / ".local/share/node-visualizer/infopanel-snapshot.json"
 SETTINGS_PATH = Path.home() / ".local/share/node-visualizer/settings.json"
+REMOTE_PASSWORD_PATH = Path.home() / ".local/share/node-visualizer/remote-password"
 HISTORY_PATH = Path.home() / ".local/share/InfoPanel/plugins/algorand-node.history.bin"
 PRICES_PATH = Path.home() / ".local/share/InfoPanel/plugins/algorand-node.prices.bin"
 PRICE_MAGIC = 1347568433
@@ -43,8 +48,9 @@ DEFAULT_SCHEME_TIMES = {
     "dusk": {"start": "17:00", "end": "20:00"},
     "twilight": {"start": "20:00", "end": "06:00"},
 }
-HOST = "127.0.0.1"
+HOST = "0.0.0.0"
 PORT = 8765
+SESSION_COOKIE = "nv_session"
 USER_AGENT = "NodeVisualizer/1.0"
 SNAPSHOT_FRESH_MS = 6000
 METRICS_EVERY = 8.0
@@ -52,6 +58,10 @@ PENDING_EVERY = 8.0
 FALLBACK_STATUS_EVERY = 12.0
 PRICE_EVERY = 300.0
 BANNER_CACHE_SEC = 8.0
+sessions: set[str] = set()
+sessions_lock = threading.Lock()
+login_failures: dict[str, list[float]] = {}
+login_lock = threading.Lock()
 LOG_CHUNK = 64 * 1024
 LOG_PAUSE = 0.08
 PRICE_URL = "https://api.coingecko.com/api/v3/simple/price?ids=algorand&vs_currencies=usd"
@@ -841,6 +851,62 @@ def status_loop(tail: LogTail) -> None:
         time.sleep(0.2)
 
 
+def remote_password() -> str:
+    REMOTE_PASSWORD_PATH.parent.mkdir(parents=True, exist_ok=True)
+    if REMOTE_PASSWORD_PATH.exists():
+        saved = REMOTE_PASSWORD_PATH.read_text(encoding="utf-8").strip()
+        if saved:
+            return saved
+    password = secrets.token_urlsafe(9)
+    REMOTE_PASSWORD_PATH.write_text(password + "\n", encoding="utf-8")
+    REMOTE_PASSWORD_PATH.chmod(0o600)
+    return password
+
+
+def lan_address() -> str:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("192.168.50.1", 80))
+        return sock.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        sock.close()
+
+
+def login_page(message: str = "") -> bytes:
+    note = f"<p class='warn'>{message}</p>" if message else ""
+    html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Node Visualizer</title>
+  <style>
+    body {{ margin: 0; min-height: 100vh; display: grid; place-items: center; background: #05070c; color: #e8eef6; font-family: "Segoe UI", sans-serif; }}
+    form {{ width: min(360px, calc(100% - 32px)); padding: 24px; background: #101722; border: 1px solid #243044; }}
+    h1 {{ margin: 0 0 8px; font-size: 22px; }}
+    p {{ margin: 0 0 16px; color: #8ea0b5; }}
+    .warn {{ color: #f0c36a; }}
+    input, button {{ width: 100%; box-sizing: border-box; font: inherit; padding: 10px; }}
+    input {{ margin-bottom: 12px; background: #05070c; color: #e8eef6; border: 1px solid #243044; }}
+    button {{ background: #1d4f7a; color: white; border: 0; }}
+  </style>
+</head>
+<body>
+  <form method="post" action="/login">
+    <h1>Node Visualizer</h1>
+    <p>Enter the password from the node computer.</p>
+    {note}
+    <input type="password" name="password" autocomplete="current-password" autofocus>
+    <button type="submit">Open skyline</button>
+  </form>
+</body>
+</html>
+"""
+    return html.encode("utf-8")
+
+
 class Handler(SimpleHTTPRequestHandler):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, directory=str(WEB), **kwargs)
@@ -848,7 +914,100 @@ class Handler(SimpleHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         return
 
+    def client_is_local(self) -> bool:
+        host = self.client_address[0]
+        return host in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+
+    def cookie_session(self) -> str:
+        raw = self.headers.get("Cookie") or ""
+        cookie = SimpleCookie()
+        try:
+            cookie.load(raw)
+        except Exception:
+            return ""
+        morsel = cookie.get(SESSION_COOKIE)
+        return morsel.value if morsel else ""
+
+    def authorized(self) -> bool:
+        if self.client_is_local():
+            return True
+        token = self.cookie_session()
+        if not token:
+            return False
+        with sessions_lock:
+            return token in sessions
+
+    def send_login(self, message: str = "", status: int = 200) -> None:
+        body = login_page(message)
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def require_auth(self) -> bool:
+        if self.authorized():
+            return True
+        if self.path.startswith("/api/"):
+            self.send_error(401, "Password required")
+            return False
+        self.send_login()
+        return False
+
+    def too_many_logins(self) -> bool:
+        now = time.time()
+        host = self.client_address[0]
+        with login_lock:
+            recent = [stamp for stamp in login_failures.get(host, []) if now - stamp < 300]
+            login_failures[host] = recent
+            return len(recent) >= 8
+
+    def note_login_failure(self) -> None:
+        host = self.client_address[0]
+        with login_lock:
+            login_failures.setdefault(host, []).append(time.time())
+
+    def handle_login(self) -> None:
+        if self.client_is_local():
+            self.send_response(303)
+            self.send_header("Location", "/")
+            self.end_headers()
+            return
+        if self.too_many_logins():
+            self.send_login("Too many tries. Wait a few minutes and try again.", 429)
+            return
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0 or length > 512:
+            self.send_login("Enter the password.", 400)
+            return
+        raw = self.rfile.read(length).decode("utf-8", "replace")
+        offered = (parse_qs(raw).get("password") or [""])[0].encode("utf-8")
+        expected = remote_password().encode("utf-8")
+        matched = len(offered) == len(expected) and hmac.compare_digest(offered, expected)
+        if not matched:
+            self.note_login_failure()
+            self.send_login("That password did not match.", 401)
+            return
+        token = secrets.token_urlsafe(24)
+        with sessions_lock:
+            sessions.add(token)
+        self.send_response(303)
+        self.send_header("Location", "/")
+        self.send_header("Set-Cookie", f"{SESSION_COOKIE}={token}; HttpOnly; SameSite=Lax; Path=/")
+        self.end_headers()
+
+    def do_HEAD(self) -> None:  # noqa: N802
+        if not self.require_auth():
+            return
+        return super().do_HEAD()
+
     def do_POST(self) -> None:  # noqa: N802
+        if self.path == "/login":
+            self.handle_login()
+            return
+        if not self.require_auth():
+            return
         if self.path != "/api/settings":
             self.send_error(404)
             return
@@ -906,6 +1065,16 @@ class Handler(SimpleHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self) -> None:  # noqa: N802
+        if self.path == "/login":
+            if self.authorized():
+                self.send_response(303)
+                self.send_header("Location", "/")
+                self.end_headers()
+                return
+            self.send_login()
+            return
+        if not self.require_auth():
+            return
         if self.path == "/api/settings":
             with settings_lock:
                 body = json.dumps(read_settings()).encode("utf-8")
@@ -968,8 +1137,10 @@ def main() -> None:
     tail = LogTail()
     worker = threading.Thread(target=status_loop, args=(tail,), daemon=True)
     worker.start()
+    remote_password()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
-    print(f"Node Visualizer on http://{HOST}:{PORT}", flush=True)
+    print(f"Node Visualizer on http://127.0.0.1:{PORT}", flush=True)
+    print(f"Other computers on this network can open http://{lan_address()}:{PORT}", flush=True)
     print("This app only reads. It does not change the Algorand node.", flush=True)
     server.serve_forever()
 

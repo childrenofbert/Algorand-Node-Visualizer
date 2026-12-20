@@ -297,6 +297,12 @@ class SettingsWindow(Gtk.Window):
         self.background_button.connect("clicked", self.on_background)
         box.pack_start(self.background_button, False, False, 0)
 
+        box.pack_start(self.heading("Other computer"), False, False, 0)
+        remote_note = Gtk.Label(label=remote_help_text(), xalign=0)
+        remote_note.set_line_wrap(True)
+        remote_note.set_selectable(True)
+        box.pack_start(remote_note, False, False, 0)
+
         box.pack_start(self.heading("Style"), False, False, 0)
         self.style_buttons = self.choice_row(box, STYLES, self.on_style)
 
@@ -627,6 +633,30 @@ def stop_wallpaper() -> None:
                 pass
     WALLPAPER_PID.unlink(missing_ok=True)
     WALLPAPER_FLAG.unlink(missing_ok=True)
+
+
+def lan_address() -> str:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("192.168.50.1", 80))
+        return sock.getsockname()[0]
+    except OSError:
+        return "this computer"
+    finally:
+        sock.close()
+
+
+def remote_help_text() -> str:
+    password_path = STATE / "remote-password"
+    try:
+        password = password_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        password = ""
+    if not password:
+        return "Start the watcher, then open Settings again to see the other-computer address and password."
+    return (
+        f"On the other computer, open http://{lan_address()}:{PORT} and enter this password: {password}"
+    )
 
 
 def already_running() -> bool:

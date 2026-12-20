@@ -25,6 +25,16 @@ The app does not start when you log in. **Close tray** only hides the icon. It d
 
 The watcher can also be started with `./run.sh`. The page is [http://127.0.0.1:8765](http://127.0.0.1:8765).
 
+## Other computer
+
+The node and the reader stay on this computer. Another computer on the same home network can open the skyline in a browser.
+
+1. Start the watcher on this computer.
+2. Open tray **Settings** and find **Other computer**. That shows the address and password.
+3. On the other computer, open that address and enter the password.
+
+This computer does not need a password. The other computer does. The node token stays on this computer. Do not open this page to the internet.
+
 ## InfoPanel sharing
 
 If InfoPanel is open, install plugin **1.9.21** so the visualizer can reuse the status InfoPanel already fetched. Until that plugin is installed, the visualizer will not copy InfoPanel's 2-second node polls.
