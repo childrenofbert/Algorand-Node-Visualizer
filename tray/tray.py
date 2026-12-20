@@ -475,6 +475,32 @@ class SettingsWindow(Gtk.Window):
         self.public_box.pack_start(use_addresses, False, False, 0)
         box.pack_start(self.public_box, False, False, 0)
 
+        self.node_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.node_box.pack_start(Gtk.Label(label="Node folder", xalign=0), False, False, 0)
+        node_note = Gtk.Label(
+            label="Leave this on automatic search unless the node files are in a different folder.",
+            xalign=0,
+        )
+        node_note.set_line_wrap(True)
+        self.node_box.pack_start(node_note, False, False, 0)
+        self.node_dir = Gtk.Entry()
+        self.node_box.pack_start(self.node_dir, False, False, 0)
+        node_buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        choose_folder = Gtk.Button(label="Choose folder")
+        choose_folder.connect("clicked", self.on_choose_node_dir)
+        use_folder = Gtk.Button(label="Use this folder")
+        use_folder.connect("clicked", self.on_node_dir)
+        use_auto = Gtk.Button(label="Use automatic search")
+        use_auto.connect("clicked", self.on_node_dir_auto)
+        node_buttons.pack_start(choose_folder, False, False, 0)
+        node_buttons.pack_start(use_folder, False, False, 0)
+        node_buttons.pack_start(use_auto, False, False, 0)
+        self.node_box.pack_start(node_buttons, False, False, 0)
+        self.node_dir_note = Gtk.Label(label="", xalign=0)
+        self.node_dir_note.set_line_wrap(True)
+        self.node_box.pack_start(self.node_dir_note, False, False, 0)
+        box.pack_start(self.node_box, False, False, 0)
+
         box.pack_start(self.heading("Desktop background"), False, False, 0)
         background_note = Gtk.Label(
             label="Put the live skyline behind your windows and desktop icons. Your normal windows stay usable.",
@@ -633,16 +659,19 @@ class SettingsWindow(Gtk.Window):
         if mode == "other":
             self.other_box.show_all()
             self.public_box.hide()
+            self.node_box.hide()
             self.share_heading.hide()
             self.remote_note.hide()
         elif mode == "public":
             self.other_box.hide()
             self.public_box.show_all()
+            self.node_box.hide()
             self.share_heading.hide()
             self.remote_note.hide()
         else:
             self.other_box.hide()
             self.public_box.hide()
+            self.node_box.show_all()
             self.share_heading.show()
             self.remote_note.show()
         for value, button in self.scheme_mode_buttons.items():
@@ -668,6 +697,18 @@ class SettingsWindow(Gtk.Window):
             saved = str(data.get("publicAddresses") or "")
             if saved or not self.public_addresses.get_text().strip():
                 self.public_addresses.set_text(saved)
+        if not self.node_dir.has_focus():
+            self.node_dir.set_text(str(data.get("nodeDir") or data.get("nodeDirFound") or ""))
+        if data.get("nodeDir") and not data.get("nodeDirSavedOk"):
+            self.node_dir_note.set_text("That chosen folder was not found. Choose the folder that holds the node files.")
+        elif data.get("nodeDirOk"):
+            found = str(data.get("nodeDirFound") or "")
+            if data.get("nodeDir"):
+                self.node_dir_note.set_text(f"Using the chosen folder: {found}")
+            else:
+                self.node_dir_note.set_text(f"Found automatically: {found}")
+        else:
+            self.node_dir_note.set_text("No node folder was found. Choose the folder that holds the node files.")
 
     def on_style(self, button: Gtk.ToggleButton, value: str) -> None:
         if not button.get_active():
@@ -715,6 +756,47 @@ class SettingsWindow(Gtk.Window):
 
     def on_public_addresses(self, _button=None) -> None:
         self.save_public_addresses(open_page=True)
+
+    def restart_local_watcher(self) -> str | None:
+        stop_watcher()
+        return start_watcher()
+
+    def on_choose_node_dir(self, _button: Gtk.Button) -> None:
+        dialog = Gtk.FileChooserDialog(
+            title="Choose the node folder",
+            parent=self,
+            action=Gtk.FileChooserAction.SELECT_FOLDER,
+        )
+        dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        dialog.add_button("Choose", Gtk.ResponseType.OK)
+        response = dialog.run()
+        chosen = dialog.get_filename() if response == Gtk.ResponseType.OK else ""
+        dialog.destroy()
+        if not chosen:
+            return
+        self.node_dir.set_text(chosen)
+        self.on_node_dir(None)
+
+    def on_node_dir(self, _button: Gtk.Button | None) -> None:
+        if save_settings({"nodeDir": self.node_dir.get_text().strip()}) is None:
+            notify("Could not use that folder", "Choose the folder that holds the node files, then try again.")
+            return
+        error = self.restart_local_watcher()
+        if error:
+            notify("Could not start", error)
+            return
+        self.refresh_choices()
+
+    def on_node_dir_auto(self, _button: Gtk.Button) -> None:
+        self.node_dir.set_text("")
+        if save_settings({"nodeDir": ""}) is None:
+            notify("Could not save", "Start the watcher, then try Settings again.")
+            return
+        error = self.restart_local_watcher()
+        if error:
+            notify("Could not start", error)
+            return
+        self.refresh_choices()
 
     def on_fps(self, button: Gtk.ToggleButton, value: int) -> None:
         if not button.get_active():

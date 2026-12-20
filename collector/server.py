@@ -23,7 +23,8 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from paths import find_node_dir, infopanel_plugin_dir, node_port, state_dir
+from paths import find_node_dir, infopanel_plugin_dir, looks_like_data, node_port, resolve_node_dir, state_dir
+from local_feed import DETAIL_EVERY, STATUS_EVERY, LocalNodeFeed
 from public_feed import PublicFeed, format_addresses, parse_addresses, read_public_block_json
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -60,7 +61,6 @@ USER_AGENT = "NodeVisualizer/1.0"
 SNAPSHOT_FRESH_MS = 6000
 METRICS_EVERY = 8.0
 PENDING_EVERY = 8.0
-FALLBACK_STATUS_EVERY = 12.0
 PRICE_EVERY = 300.0
 BANNER_CACHE_SEC = 8.0
 sessions: set[str] = set()
@@ -71,6 +71,7 @@ LOG_CHUNK = 64 * 1024
 LOG_PAUSE = 0.08
 PRICE_URL = "https://api.coingecko.com/api/v3/simple/price?ids=algorand&vs_currencies=usd"
 PUBLIC_FEED = PublicFeed()
+LOCAL_FEED = LocalNodeFeed()
 
 state_lock = threading.Lock()
 settings_lock = threading.Lock()
@@ -117,6 +118,7 @@ def default_settings() -> dict[str, Any]:
         "schemeTimes": {name: dict(span) for name, span in DEFAULT_SCHEME_TIMES.items()},
         "dataSource": "local",
         "publicAddresses": "",
+        "nodeDir": "",
     }
 
 
@@ -195,6 +197,9 @@ def read_settings() -> dict[str, Any]:
     if isinstance(addresses, str):
         parsed, error = parse_addresses(addresses) if addresses.strip() else ([], None)
         data["publicAddresses"] = format_addresses(parsed) if parsed and not error else addresses.strip()
+    node_dir = raw.get("nodeDir")
+    if isinstance(node_dir, str):
+        data["nodeDir"] = node_dir.strip()
     return data
 
 
@@ -271,7 +276,7 @@ def infopanel_running() -> bool:
 
 
 def read_token() -> str | None:
-    for name in ("algod.token", "algod.admin.token"):
+    for name in ("algod.admin.token", "algod.token"):
         path = DATA_DIR / name
         try:
             token = path.read_text(encoding="utf-8").strip()
@@ -793,7 +798,12 @@ class LogTail:
         if len(address) == 58:
             self.our_addresses.add(address)
 
+    def note_addresses(self, addresses: list[str]) -> None:
+        for address in addresses:
+            self._remember_address(address)
+
     def _load_snapshot_addresses(self) -> None:
+        self.note_addresses(LOCAL_FEED.addresses)
         snap = read_snapshot()
         if not snap:
             return
@@ -901,9 +911,10 @@ def status_loop(tail: LogTail) -> None:
                 source="fallback",
                 infopanel=False,
                 safety="ok",
-                safetyNote="InfoPanel is closed. Using quiet fallback reads.",
+                safetyNote="InfoPanel is closed. Reading the local node directly.",
             )
-            if now - last_fallback >= FALLBACK_STATUS_EVERY:
+            catching = status.get("sync") == "Syncing"
+            if now - last_fallback >= STATUS_EVERY:
                 last_fallback = now
                 code, body = node_get("/v2/status")
                 if code == 200:
@@ -912,16 +923,38 @@ def status_loop(tail: LogTail) -> None:
                         rnd = int(obj.get("last-round") or 0)
                         catching = int(obj.get("catchup-time") or 0) > 0
                         set_status(round=rnd, sync="Syncing" if catching else "Synced")
+                        if rnd and rnd != last_round:
+                            last_round = rnd
+                            publish({"kind": "round", "round": rnd})
+                        LOCAL_FEED.note_pace(rnd)
                         if catching:
                             set_status(banner="Node is catching up. Visualizer is backing off.")
                     except Exception:
                         set_status(safety="warn", safetyNote="Node status read failed. Backing off.")
                 else:
+                    catching = True
                     set_status(sync="Stopped", safety="warn", safetyNote="Node REST is not answering.")
+            if not catching and now - LOCAL_FEED.last_detail >= DETAIL_EVERY:
+                LOCAL_FEED.last_detail = now
+                current = int(status.get("round") or 0)
+                if LOCAL_FEED.refresh_details(node_get, current):
+                    tail.note_addresses(LOCAL_FEED.addresses)
+                    key_days, key_date = LOCAL_FEED.key_status(current)
+                    set_status(keyDays=key_days, keyDate=key_date)
+                    if LOCAL_FEED.last_proposed:
+                        note_created(LOCAL_FEED.last_proposed)
+                    if LOCAL_FEED.last_heartbeat:
+                        note_heartbeat(LOCAL_FEED.last_heartbeat)
+                    stake = LOCAL_FEED.stake if LOCAL_FEED.stake_known else 0
+                    online = LOCAL_FEED.online if LOCAL_FEED.supply_known else 0
+                    chance = no_block_probability(stake, online, current, last_created_round())
+                    set_status(noBlock=None if chance is None else round(chance, 2))
 
         key_days = status.get("keyDays")
-        if isinstance(key_days, (int, float)) and key_days <= 14:
+        if isinstance(key_days, (int, float)) and key_days <= 5:
             set_status(banner="Participation key expires soon.")
+        elif status.get("banner") == "Participation key expires soon.":
+            set_status(banner=None)
         tail.follow()
         time.sleep(0.2)
 
@@ -1138,6 +1171,16 @@ class Handler(SimpleHTTPRequestHandler):
                     data["publicAddresses"] = format_addresses(parsed)
                 else:
                     data["publicAddresses"] = ""
+            if "nodeDir" in incoming:
+                raw_dir = str(incoming.get("nodeDir") or "").strip()
+                if raw_dir:
+                    resolved = resolve_node_dir(raw_dir)
+                    if resolved is None:
+                        self.send_error(400, "That folder does not look like an Algorand node folder.")
+                        return
+                    data["nodeDir"] = str(resolved)
+                else:
+                    data["nodeDir"] = ""
             if "schemeTimes" in incoming:
                 data["schemeTimes"] = clean_scheme_times(incoming.get("schemeTimes"))
             if incoming.get("test") is True:
@@ -1169,7 +1212,11 @@ class Handler(SimpleHTTPRequestHandler):
             return
         if self.path == "/api/settings":
             with settings_lock:
-                body = json.dumps(read_settings()).encode("utf-8")
+                data = read_settings()
+            data["nodeDirFound"] = str(DATA_DIR)
+            data["nodeDirOk"] = looks_like_data(DATA_DIR)
+            data["nodeDirSavedOk"] = resolve_node_dir(str(data.get("nodeDir") or "")) is not None
+            body = json.dumps(data).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Cache-Control", "no-store")

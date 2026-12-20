@@ -48,7 +48,7 @@ python3 tray/tray.py
 4. For **Public address**, enter the Algorand address, then click **Use these addresses**. Separate more than one address with a comma.
 5. Choose **Open skyline** to see it the visualizer in browser.
 
-**This computer** looks for the node in `C:\ProgramData\FUNC\algorand` on Windows and `/usr/share/func/algorand` on Linux, but a custom directory can be set if needed.
+**This computer** looks for the node in `C:\ProgramData\FUNC\algorand` on Windows and `/usr/share/func/algorand` on Linux, but a custom directory can be set if needed. In **Settings**, choose that **Node folder**, then click **Use this folder**.
 
 Settings also has style, aspect ratio, color scheme, frame rate, particles, and reflections. Desktop is the usual full-screen skyline. Banner is for a short, wide screen. **Use as desktop background** puts the live skyline behind the desktop. **Start when this computer starts** brings it back after you log in.
 
@@ -66,6 +66,6 @@ The node host gathers the node data and shares it over your local network. The o
 InfoPanel is an open source app that lets you build custom PC hardware monitor windows/screens. The Windows version that works with most USB panel screens can be found here: https://github.com/emaspa/infopanel-1
 and the Linux version here: https://github.com/emaspa/InfoPanel-linux
 
-The [Algorand InfoPanel Plugin](https://github.com/childrenofbert/AlgorandInfoPanel) adds various Algorand price data and local node data feeds as available sensors in InfoPanel. If InfoPanel with the Algorand Plugin is running on the same PC as the Node Visualizer, the visualizer app will get its data from the InfoPanel feed rather than fetching duplicate data. (InfoPanel is not used at all when visualizing a public node address, only for local node data)
+The [Algorand InfoPanel Plugin](https://github.com/childrenofbert/AlgorandInfoPanel) adds various Algorand price data and local node data feeds as available sensors in InfoPanel. If InfoPanel with the Algorand Plugin is running on the same PC as the Node Visualizer, the visualizer app will get its data from the InfoPanel feed rather than fetching duplicate data. If InfoPanel is not running, the visualizer reads the local node itself and still shows the boat and the heartbeat. (InfoPanel is not used at all when visualizing a public node address, only for local node data)
 
 To install the InfoPanel plugin, download the zip, then in InfoPanel open **Plugins**, choose **Import Plugin**, and select the zip. Do not unzip it first. Use `InfoPanel.Algorand.zip` on Windows and `InfoPanel.Algorand.Linux.zip` on Linux.

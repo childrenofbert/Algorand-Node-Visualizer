@@ -20,7 +20,7 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 import tkinter as tk
-from tkinter import ttk
+from tkinter import filedialog, ttk
 
 import pystray
 from PIL import Image
@@ -570,6 +570,24 @@ class SettingsWindow:
         ttk.Button(self.public_box, text="Use these addresses", command=self.on_public_addresses).pack(anchor="w", pady=8)
         self.public_box.pack(fill="x", pady=6)
 
+        self.local_node_box = ttk.Frame(self.body)
+        ttk.Label(self.local_node_box, text="Node folder").pack(anchor="w")
+        ttk.Label(
+            self.local_node_box,
+            text="Leave this on automatic search unless the node files are in a different folder.",
+            wraplength=440,
+        ).pack(anchor="w")
+        self.node_dir = ttk.Entry(self.local_node_box)
+        self.node_dir.pack(fill="x", pady=(4, 0))
+        node_buttons = ttk.Frame(self.local_node_box)
+        node_buttons.pack(fill="x", pady=6)
+        ttk.Button(node_buttons, text="Choose folder", command=self.on_choose_node_dir).pack(side="left")
+        ttk.Button(node_buttons, text="Use this folder", command=self.on_node_dir).pack(side="left", padx=(8, 0))
+        ttk.Button(node_buttons, text="Use automatic search", command=self.on_node_dir_auto).pack(side="left", padx=(8, 0))
+        self.node_dir_note = ttk.Label(self.local_node_box, text="", wraplength=440)
+        self.node_dir_note.pack(anchor="w")
+        self.local_node_box.pack(fill="x", pady=6)
+
         self.after_source = self._heading("Desktop background")
         ttk.Label(
             self.body,
@@ -662,14 +680,17 @@ class SettingsWindow:
         if mode == "linux":
             self.linux_box.pack(fill="x", pady=6, before=self.after_source)
             self.public_box.pack_forget()
+            self.local_node_box.pack_forget()
             self.local_share.pack_forget()
         elif mode == "public":
             self.linux_box.pack_forget()
             self.public_box.pack(fill="x", pady=6, before=self.after_source)
+            self.local_node_box.pack_forget()
             self.local_share.pack_forget()
         else:
             self.linux_box.pack_forget()
             self.public_box.pack_forget()
+            self.local_node_box.pack(fill="x", pady=6, before=self.after_source)
             self.local_share.pack(fill="x")
             self.share_note.configure(text=remote_help_text())
 
@@ -704,6 +725,20 @@ class SettingsWindow:
             if saved or not self.public_addresses.get().strip():
                 self.public_addresses.delete(0, "end")
                 self.public_addresses.insert(0, saved)
+        if self.win.focus_get() is not self.node_dir:
+            shown = str(data.get("nodeDir") or data.get("nodeDirFound") or "")
+            self.node_dir.delete(0, "end")
+            self.node_dir.insert(0, shown)
+        if data.get("nodeDir") and not data.get("nodeDirSavedOk"):
+            self.node_dir_note.configure(text="That chosen folder was not found. Choose the folder that holds the node files.")
+        elif data.get("nodeDirOk"):
+            found = str(data.get("nodeDirFound") or "")
+            if data.get("nodeDir"):
+                self.node_dir_note.configure(text=f"Using the chosen folder: {found}")
+            else:
+                self.node_dir_note.configure(text=f"Found automatically: {found}")
+        else:
+            self.node_dir_note.configure(text="No node folder was found. Choose the folder that holds the node files.")
         self._toggle_mode_boxes()
 
     def on_mode(self) -> None:
@@ -781,6 +816,39 @@ class SettingsWindow:
 
     def on_public_addresses(self) -> None:
         self.save_public_addresses(open_page=True)
+
+    def restart_local_watcher(self) -> str | None:
+        stop_watcher()
+        return start_watcher()
+
+    def on_choose_node_dir(self) -> None:
+        chosen = filedialog.askdirectory(parent=self.win, title="Choose the node folder")
+        if not chosen:
+            return
+        self.node_dir.delete(0, "end")
+        self.node_dir.insert(0, chosen)
+        self.on_node_dir()
+
+    def on_node_dir(self) -> None:
+        if save_settings({"nodeDir": self.node_dir.get().strip()}) is None:
+            self.tray.notify("Could not use that folder", "Choose the folder that holds the node files, then try again.")
+            return
+        error = self.restart_local_watcher()
+        if error:
+            self.tray.notify("Could not start", error)
+            return
+        self.refresh_choices()
+
+    def on_node_dir_auto(self) -> None:
+        self.node_dir.delete(0, "end")
+        if save_settings({"nodeDir": ""}) is None:
+            self.tray.notify("Could not save", "Start the watcher, then try Settings again.")
+            return
+        error = self.restart_local_watcher()
+        if error:
+            self.tray.notify("Could not start", error)
+            return
+        self.refresh_choices()
 
     def on_fps(self) -> None:
         self._save({"fps": int(self.fps.get())})

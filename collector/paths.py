@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from pathlib import Path
@@ -36,7 +37,36 @@ def follow_pointer(root: Path) -> Path:
     return Path(text) if text else root
 
 
+def resolve_node_dir(raw: str) -> Path | None:
+    text = (raw or "").strip().strip('"')
+    if not text:
+        return None
+    path = Path(text).expanduser()
+    if looks_like_data(path):
+        return path
+    nested = path / "algorand"
+    if looks_like_data(nested):
+        return nested
+    return None
+
+
+def saved_node_dir() -> str:
+    try:
+        raw = (state_dir() / "settings.json").read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except Exception:
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    value = data.get("nodeDir")
+    return value.strip() if isinstance(value, str) else ""
+
+
 def find_node_dir() -> Path:
+    override = resolve_node_dir(saved_node_dir())
+    if override is not None:
+        return override
+
     env_data = os.environ.get("ALGORAND_DATA", "").strip()
     if env_data and looks_like_data(Path(env_data)):
         return Path(env_data)
