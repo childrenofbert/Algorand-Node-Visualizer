@@ -7,6 +7,7 @@ It does not change Algorand node settings.
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import socket
@@ -57,10 +58,22 @@ PORT = 8765
 PAGE = f"http://{HOST}:{PORT}"
 SETTINGS_URL = f"{PAGE}/api/settings"
 STYLES = (("default", "Slop"), ("pixel", "Pixel"), ("voxel", "Voxel"))
-VIEWS = (("21:9", "21:9"), ("16:9", "16:9"), ("4:1", "4:1"))
+VIEWS = (("desktop", "Desktop"), ("banner", "Banner"))
+
+
+def shown_view(value: str | None) -> str | None:
+    if value in {"banner", "4:1", "wide"}:
+        return "banner"
+    if value in {"desktop", "21:9", "16:9", "standard"}:
+        return "desktop"
+    return None
+
+
+def stored_view(value: str | None) -> str:
+    return "4:1" if value == "banner" else "21:9"
 FPS_CHOICES = ((15, "15"), (30, "30"), (60, "60"), (120, "120"))
 PARTICLE_CHOICES = (("few", "Few"), ("normal", "Normal"), ("many", "Many"))
-REFLECTION_CHOICES = (("off", "Off"), ("soft", "Soft"), ("full", "Full"))
+REFLECTION_CHOICES = (("off", "Off"), ("soft", "Sparse"), ("full", "Full"))
 SCHEME_MODES = (("manual", "One scheme"), ("clock", "Time of day"))
 SCHEMES = (("twilight", "Twilight"), ("dawn", "Dawn"), ("daylight", "Daylight"), ("dusk", "Dusk"))
 DEFAULT_SCHEME_TIMES = {
@@ -71,6 +84,13 @@ DEFAULT_SCHEME_TIMES = {
 }
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 LINK = LinuxLink()
+_KERNEL32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_KERNEL32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+_KERNEL32.OpenProcess.restype = ctypes.c_void_p
+_KERNEL32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+_KERNEL32.GetExitCodeProcess.restype = ctypes.c_int
+_KERNEL32.CloseHandle.argtypes = [ctypes.c_void_p]
+_KERNEL32.CloseHandle.restype = ctypes.c_int
 
 
 def python_exe() -> str:
@@ -86,7 +106,7 @@ def read_mode() -> str:
     try:
         data = json.loads(MODE_FILE.read_text(encoding="utf-8"))
         mode = data.get("mode")
-        if mode in {"local", "linux"}:
+        if mode in {"local", "linux", "public"}:
             return mode
     except Exception:
         pass
@@ -101,13 +121,96 @@ def write_mode(mode: str) -> None:
 def pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
+    handle = _KERNEL32.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return False
     try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
+        code = ctypes.c_ulong()
+        if not _KERNEL32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return False
+        return code.value == 259
+    finally:
+        _KERNEL32.CloseHandle(handle)
+
+
+def listener_pid(port: int) -> int:
+    try:
+        output = subprocess.check_output(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                f"(Get-NetTCPConnection -LocalPort {int(port)} -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty OwningProcess)",
+            ],
+            creationflags=CREATE_NO_WINDOW,
+            text=True,
+            timeout=8,
+        )
+        return int((output or "").strip() or 0)
     except Exception:
-        return False
+        return 0
+
+
+def process_command(pid: int) -> str:
+    if pid <= 0:
+        return ""
+    try:
+        output = subprocess.check_output(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                f"(Get-CimInstance Win32_Process -Filter \"ProcessId={int(pid)}\").CommandLine",
+            ],
+            creationflags=CREATE_NO_WINDOW,
+            text=True,
+            timeout=8,
+        )
+        return output or ""
+    except Exception:
+        return ""
+
+
+def matching_pids(fragment: str) -> list[int]:
+    try:
+        output = subprocess.check_output(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like $env:NV_MATCH } | ForEach-Object { $_.ProcessId }",
+            ],
+            creationflags=CREATE_NO_WINDOW,
+            text=True,
+            timeout=8,
+            env={**os.environ, "NV_MATCH": f"*{fragment}*"},
+        )
+    except Exception:
+        return []
+    found = []
+    for line in output.splitlines():
+        line = line.strip()
+        if line.isdigit():
+            found.append(int(line))
+    return found
+
+
+def stop_pid(pid: int) -> None:
+    if not pid_alive(pid):
+        return
+    try:
+        os.kill(pid, 15)
+    except OSError:
+        pass
+    for _ in range(30):
+        if not pid_alive(pid):
+            return
+        time.sleep(0.1)
+    if pid_alive(pid):
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
 
 
 def read_pid(path: Path) -> int:
@@ -125,15 +228,29 @@ def local_port_open() -> bool:
         return False
 
 
+def our_watcher_pid() -> int:
+    pid = read_pid(PID_FILE)
+    if pid_alive(pid):
+        return pid
+    owner = listener_pid(PORT)
+    if pid_alive(owner) and "server.py" in process_command(owner):
+        PID_FILE.write_text(str(owner), encoding="utf-8")
+        return owner
+    return 0
+
+
 def watcher_running() -> bool:
-    return pid_alive(read_pid(PID_FILE)) and local_port_open()
+    return pid_alive(our_watcher_pid()) and local_port_open()
 
 
 def start_watcher() -> str | None:
     if watcher_running():
         return None
-    if local_port_open() and not pid_alive(read_pid(PID_FILE)):
+    owner = listener_pid(PORT)
+    if local_port_open() and owner and "server.py" not in process_command(owner):
         return "Port 8765 is already in use by another program."
+    if our_watcher_pid() and local_port_open():
+        return None
     STATE.mkdir(parents=True, exist_ok=True)
     log = open(LOG_FILE, "ab")
     proc = subprocess.Popen(
@@ -145,7 +262,7 @@ def start_watcher() -> str | None:
     )
     PID_FILE.write_text(str(proc.pid), encoding="utf-8")
     for _ in range(40):
-        if watcher_running():
+        if pid_alive(proc.pid) and local_port_open():
             return None
         if proc.poll() is not None:
             return "The watcher stopped right after starting. See watcher.log."
@@ -154,35 +271,41 @@ def start_watcher() -> str | None:
 
 
 def stop_watcher() -> str | None:
-    pid = read_pid(PID_FILE)
-    if pid_alive(pid):
-        try:
-            os.kill(pid, 15)
-        except OSError:
-            pass
-        for _ in range(30):
-            if not pid_alive(pid):
-                break
-            time.sleep(0.1)
-        if pid_alive(pid):
-            try:
-                os.kill(pid, 9)
-            except OSError:
-                pass
+    pids = set(matching_pids("collector\\server.py") + matching_pids("collector/server.py"))
+    pid = our_watcher_pid()
+    if pid:
+        pids.add(pid)
+    for item in pids:
+        stop_pid(item)
     PID_FILE.unlink(missing_ok=True)
-    if watcher_running():
+    if local_port_open() and our_watcher_pid():
         return "The watcher did not stop."
     return None
 
 
+def our_wallpaper_pid() -> int:
+    pid = read_pid(WALLPAPER_PID)
+    if pid_alive(pid):
+        return pid
+    for item in matching_pids("wallpaper_win.py"):
+        if pid_alive(item):
+            WALLPAPER_PID.write_text(str(item), encoding="utf-8")
+            return item
+    return 0
+
+
 def wallpaper_running() -> bool:
-    return pid_alive(read_pid(WALLPAPER_PID))
+    return bool(our_wallpaper_pid())
 
 
 def current_page() -> str:
     if read_mode() == "linux":
         return LINK.page
     return PAGE
+
+
+def uses_local_watcher() -> bool:
+    return read_mode() != "linux"
 
 
 def start_wallpaper() -> str | None:
@@ -216,23 +339,22 @@ def start_wallpaper() -> str | None:
 
 
 def stop_wallpaper() -> None:
-    pid = read_pid(WALLPAPER_PID)
-    if pid_alive(pid):
-        try:
-            os.kill(pid, 15)
-        except OSError:
-            pass
-        for _ in range(20):
-            if not pid_alive(pid):
-                break
-            time.sleep(0.1)
-        if pid_alive(pid):
-            try:
-                os.kill(pid, 9)
-            except OSError:
-                pass
+    pids = set(matching_pids("wallpaper_win.py"))
+    pid = our_wallpaper_pid()
+    if pid:
+        pids.add(pid)
+    for item in pids:
+        stop_pid(item)
     WALLPAPER_PID.unlink(missing_ok=True)
     WALLPAPER_FLAG.unlink(missing_ok=True)
+
+
+def proxy_ready() -> bool:
+    try:
+        with urllib.request.urlopen(LINK.page + "/api/status", timeout=2) as response:
+            return response.status == 200
+    except Exception:
+        return False
 
 
 def ensure_linux() -> str | None:
@@ -241,7 +363,16 @@ def ensure_linux() -> str | None:
         LINK.configure(saved["address"], saved["password"])
     except ValueError as exc:
         return str(exc)
+    if not proxy_ready():
+        LINK.stop()
     return LINK.start()
+
+
+def apply_local_source() -> str | None:
+    payload = {"dataSource": "public" if read_mode() == "public" else "local"}
+    if save_settings(payload) is None:
+        return "Could not switch the local watcher to this source."
+    return None
 
 
 def ensure_source() -> str | None:
@@ -249,7 +380,10 @@ def ensure_source() -> str | None:
         stop_watcher()
         return ensure_linux()
     LINK.stop()
-    return start_watcher()
+    error = start_watcher()
+    if error:
+        return error
+    return apply_local_source()
 
 
 def source_running() -> bool:
@@ -356,7 +490,7 @@ def set_autostart(enabled: bool) -> str | None:
 
 def wait_for_source(seconds: float = 120.0) -> str | None:
     deadline = time.time() + seconds
-    last = "The Linux computer is not answering."
+    last = "The local network PC is not answering."
     while time.time() < deadline:
         last = ensure_source()
         if not last:
@@ -380,7 +514,7 @@ class SettingsWindow:
         self.tray = tray
         self.win = tk.Toplevel()
         self.win.title("Node Visualizer Settings")
-        self.win.geometry("500x860")
+        self.win.geometry("560x860")
         self.win.protocol("WM_DELETE_WINDOW", self.close)
         canvas = tk.Canvas(self.win, highlightthickness=0)
         scroll = ttk.Scrollbar(self.win, orient="vertical", command=canvas.yview)
@@ -400,25 +534,26 @@ class SettingsWindow:
             "Blue windows: network votes arrived on the network.",
             "Amber windows: a block proposal arrived on the network.",
             "Sailboat: no-block chance. Left is 100%, right is 1%. It sinks at 0%.",
-            "Heart moon: this node sent a heartbeat. It stays for five minutes.",
+            "Heart moon: this node sent a heartbeat. It stays for one minute.",
         ):
             ttk.Label(self.body, text=line, wraplength=440).pack(anchor="w")
 
-        self._heading("Where the skyline comes from")
+        self._heading("Where the node data comes from")
         self.mode = tk.StringVar(value=read_mode())
         mode_row = ttk.Frame(self.body)
         mode_row.pack(fill="x", pady=4)
         ttk.Radiobutton(mode_row, text="This computer", value="local", variable=self.mode, command=self.on_mode).pack(side="left", padx=(0, 12))
-        ttk.Radiobutton(mode_row, text="Linux computer", value="linux", variable=self.mode, command=self.on_mode).pack(side="left")
+        ttk.Radiobutton(mode_row, text="Local network PC", value="linux", variable=self.mode, command=self.on_mode).pack(side="left", padx=(0, 12))
+        ttk.Radiobutton(mode_row, text="Public address", value="public", variable=self.mode, command=self.on_mode).pack(side="left")
 
         self.linux_box = ttk.Frame(self.body)
         self.linux_box.pack(fill="x", pady=6)
         saved = load_connect(CONNECT_FILE, "192.168.50.134")
-        ttk.Label(self.linux_box, text="Linux address").pack(anchor="w")
+        ttk.Label(self.linux_box, text="Local network PC address").pack(anchor="w")
         self.address = ttk.Entry(self.linux_box)
         self.address.insert(0, saved["address"])
         self.address.pack(fill="x")
-        ttk.Label(self.linux_box, text="Password from the Linux computer").pack(anchor="w", pady=(8, 0))
+        ttk.Label(self.linux_box, text="Password from the local network PC").pack(anchor="w", pady=(8, 0))
         self.password = ttk.Entry(self.linux_box, show="*")
         self.password.insert(0, saved["password"])
         self.password.pack(fill="x")
@@ -426,7 +561,16 @@ class SettingsWindow:
         self.linux_status = ttk.Label(self.linux_box, text=LINK.status_text(), wraplength=440)
         self.linux_status.pack(anchor="w")
 
-        self._heading("Desktop background")
+        self.public_box = ttk.Frame(self.body)
+        ttk.Label(self.public_box, text="Algorand address. Separate more than one address with a comma.").pack(anchor="w")
+        self.public_addresses = ttk.Entry(self.public_box)
+        self.public_addresses.pack(fill="x", pady=(4, 0))
+        self.public_addresses.bind("<Return>", lambda _event: self.on_public_addresses())
+        self.public_addresses.bind("<FocusOut>", lambda _event: self.save_public_addresses(open_page=False))
+        ttk.Button(self.public_box, text="Use these addresses", command=self.on_public_addresses).pack(anchor="w", pady=8)
+        self.public_box.pack(fill="x", pady=6)
+
+        self.after_source = self._heading("Desktop background")
         ttk.Label(
             self.body,
             text="Put the live skyline behind your windows and desktop icons. After sleep or a display change, turn it on again if it disappears.",
@@ -443,7 +587,7 @@ class SettingsWindow:
         ).pack(anchor="w", pady=(8, 0))
         ttk.Label(
             self.body,
-            text="After you log in, reconnect to the Linux skyline and put it back on the desktop. The Linux computer needs to stay on.",
+            text="After you log in, reconnect to the local network PC and put that skyline back on the desktop. That computer needs to stay on.",
             wraplength=440,
         ).pack(anchor="w")
 
@@ -456,7 +600,7 @@ class SettingsWindow:
         self._heading("Style")
         self.style = tk.StringVar()
         self._choices(STYLES, self.style, self.on_style)
-        self._heading("View")
+        self._heading("Aspect Ratio")
         self.view = tk.StringVar()
         self._choices(VIEWS, self.view, self.on_view)
         self._heading("Color scheme")
@@ -485,7 +629,7 @@ class SettingsWindow:
         self.time_note = ttk.Label(self.time_box, text="Each scheme needs a start and end, like 06:00. A range can cross midnight.", wraplength=440)
         self.time_note.pack(anchor="w")
 
-        self._heading("Frame rate")
+        self.frame_rate_heading = self._heading("Frame rate")
         ttk.Label(self.body, text="Lower is easier on the computer. 120 only helps if the screen can show it.", wraplength=440).pack(anchor="w")
         self.fps = tk.StringVar()
         self._choices(tuple((str(v), lab) for v, lab in FPS_CHOICES), self.fps, self.on_fps)
@@ -502,8 +646,10 @@ class SettingsWindow:
         self.refresh_choices()
         self._toggle_mode_boxes()
 
-    def _heading(self, text: str, parent: tk.Misc | None = None) -> None:
-        ttk.Label(parent or self.body, text=text, font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(14, 4))
+    def _heading(self, text: str, parent: tk.Misc | None = None) -> ttk.Label:
+        label = ttk.Label(parent or self.body, text=text, font=("Segoe UI", 11, "bold"))
+        label.pack(anchor="w", pady=(14, 4))
+        return label
 
     def _choices(self, choices: tuple, variable: tk.StringVar, command) -> None:
         row = ttk.Frame(self.body)
@@ -512,18 +658,25 @@ class SettingsWindow:
             ttk.Radiobutton(row, text=label, value=str(value), variable=variable, command=command).pack(side="left", padx=(0, 8))
 
     def _toggle_mode_boxes(self) -> None:
-        if self.mode.get() == "linux":
-            self.linux_box.pack(fill="x", pady=6)
+        mode = self.mode.get()
+        if mode == "linux":
+            self.linux_box.pack(fill="x", pady=6, before=self.after_source)
+            self.public_box.pack_forget()
+            self.local_share.pack_forget()
+        elif mode == "public":
+            self.linux_box.pack_forget()
+            self.public_box.pack(fill="x", pady=6, before=self.after_source)
             self.local_share.pack_forget()
         else:
             self.linux_box.pack_forget()
+            self.public_box.pack_forget()
             self.local_share.pack(fill="x")
             self.share_note.configure(text=remote_help_text())
 
     def refresh_choices(self) -> None:
         data = fetch_settings()
         self.style.set(data.get("style") if data.get("style") in dict(STYLES) else "default")
-        view = data.get("view") if data.get("view") in dict(VIEWS) else ""
+        view = shown_view(data.get("view"))
         self.view.set(view or "")
         self.fps.set(str(data.get("fps") if data.get("fps") in dict(FPS_CHOICES) else 30))
         self.particles.set(data.get("particles") if data.get("particles") in dict(PARTICLE_CHOICES) else "normal")
@@ -539,20 +692,34 @@ class SettingsWindow:
                 end.delete(0, "end")
                 end.insert(0, str(span.get("end") or DEFAULT_SCHEME_TIMES[value]["end"]))
         if self.scheme_mode.get() == "clock":
-            self.time_box.pack(fill="x", pady=4)
+            self.time_box.pack(fill="x", pady=4, before=self.frame_rate_heading)
         else:
             self.time_box.pack_forget()
         self.background_button.configure(text="Stop desktop background" if wallpaper_running() else "Use as desktop background")
         self.autostart.set(autostart_enabled())
         self.linux_status.configure(text=LINK.status_text())
+        self.mode.set(read_mode())
+        if self.win.focus_get() is not self.public_addresses:
+            saved = str(data.get("publicAddresses") or "")
+            if saved or not self.public_addresses.get().strip():
+                self.public_addresses.delete(0, "end")
+                self.public_addresses.insert(0, saved)
         self._toggle_mode_boxes()
 
     def on_mode(self) -> None:
+        keep_background = wallpaper_running() or WALLPAPER_FLAG.exists()
         write_mode(self.mode.get())
         stop_wallpaper()
         error = ensure_source()
         if error:
             self.tray.notify("Could not switch", error)
+        else:
+            if keep_background:
+                background_error = start_wallpaper()
+                if background_error:
+                    self.tray.notify("Could not use desktop background", background_error)
+            if self.mode.get() == "public":
+                webbrowser.open(current_page())
         self.refresh_choices()
         self.tray.refresh()
 
@@ -560,12 +727,19 @@ class SettingsWindow:
         save_connect(CONNECT_FILE, self.address.get().strip(), self.password.get())
         write_mode("linux")
         self.mode.set("linux")
+        keep_background = wallpaper_running() or WALLPAPER_FLAG.exists()
+        stop_wallpaper()
+        stop_watcher()
         error = ensure_linux()
         if error:
             self.tray.notify("Could not connect", error)
         else:
-            self.tray.notify("Node Visualizer", "Connected to the Linux computer.")
+            self.tray.notify("Node Visualizer", "Connected to the local network PC.")
             webbrowser.open(LINK.page)
+            if keep_background:
+                background_error = start_wallpaper()
+                if background_error:
+                    self.tray.notify("Could not use desktop background", background_error)
         self.refresh_choices()
         self.tray.refresh()
 
@@ -580,7 +754,33 @@ class SettingsWindow:
         self._save({"style": self.style.get()})
 
     def on_view(self) -> None:
-        self._save({"view": self.view.get()})
+        self._save({"view": stored_view(self.view.get())})
+
+    def save_public_addresses(self, open_page: bool = True) -> None:
+        if self.mode.get() != "public" and not open_page:
+            return
+        addresses = self.public_addresses.get().strip()
+        if not addresses:
+            return
+        write_mode("public")
+        self.mode.set("public")
+        keep_background = wallpaper_running() or WALLPAPER_FLAG.exists()
+        error = ensure_source()
+        if error:
+            self.tray.notify("Could not start", error)
+            return
+        if not self._save({"dataSource": "public", "publicAddresses": addresses}):
+            self.tray.notify("Could not use those addresses", "Check the Algorand address, then try again.")
+            return
+        if keep_background and not wallpaper_running():
+            background_error = start_wallpaper()
+            if background_error:
+                self.tray.notify("Could not use desktop background", background_error)
+        if open_page:
+            webbrowser.open(current_page())
+
+    def on_public_addresses(self) -> None:
+        self.save_public_addresses(open_page=True)
 
     def on_fps(self) -> None:
         self._save({"fps": int(self.fps.get())})
@@ -714,7 +914,7 @@ class TrayApp:
         stop_wallpaper()
         if read_mode() == "linux":
             LINK.stop()
-            self.notify("Node Visualizer", "Disconnected from the Linux computer.")
+            self.notify("Node Visualizer", "Disconnected from the local network PC.")
         else:
             error = stop_watcher()
             if error:
@@ -725,7 +925,7 @@ class TrayApp:
 
     def on_settings(self, _icon=None, _item=None) -> None:
         error = ensure_source()
-        if error and read_mode() == "local":
+        if error and read_mode() != "linux":
             self.notify("Could not start", error)
             return
         self.root.after(0, self._show_settings)
@@ -741,7 +941,7 @@ class TrayApp:
         error = ensure_source()
         if error:
             self.notify("Could not open", error)
-            if read_mode() == "linux":
+            if read_mode() in {"linux", "public"}:
                 self.root.after(0, self._show_settings)
             return
         webbrowser.open(current_page())

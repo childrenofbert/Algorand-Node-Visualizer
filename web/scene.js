@@ -7,11 +7,8 @@
   const savedStyle = localStorage.getItem("nodeSkyStyle");
   let style = savedStyle === "pixel" || savedStyle === "voxel" ? savedStyle : "default";
   const savedView = localStorage.getItem("nodeSkyView");
-  const migratedView = savedView === "wide" ? "4:1" : savedView === "standard" ? "16:9" : savedView;
   const aspect = innerWidth / Math.max(1, innerHeight);
-  let view = migratedView === "21:9" || migratedView === "16:9" || migratedView === "4:1"
-    ? migratedView
-    : aspect >= 3 ? "4:1" : aspect >= 2.05 ? "21:9" : "16:9";
+  let view = normalizeView(savedView) || (aspect >= 3 ? "banner" : "desktop");
   const wallpaperMode = new URLSearchParams(location.search).get("wallpaper") === "1";
   let scheme = "twilight";
   let schemeFade = null;
@@ -526,10 +523,21 @@
     fastScore = 0;
   }
 
+  function normalizeView(value) {
+    if (value === "banner" || value === "4:1" || value === "wide") return "banner";
+    if (value === "desktop" || value === "21:9" || value === "16:9" || value === "standard") return "desktop";
+    return "";
+  }
+
+  function layoutView() {
+    if (view === "banner") return "4:1";
+    return innerWidth / Math.max(1, innerHeight) >= 2.05 ? "21:9" : "16:9";
+  }
+
   function resize() {
     resizeCanvas();
-    const wide = view === "4:1";
-    const ultra = view === "21:9";
+    const wide = layoutView() === "4:1";
+    const ultra = layoutView() === "21:9";
     fxScale = wide ? 0.6 : 1;
     pixel = wide ? 3 : innerWidth > 1600 ? 4 : 3;
     defaultScale = ultra
@@ -646,7 +654,7 @@
   }
 
   function setView(next) {
-    const chosen = next === "21:9" || next === "4:1" ? next : "16:9";
+    const chosen = normalizeView(next) || "desktop";
     if (chosen === view) return;
     view = chosen;
     localStorage.setItem("nodeSkyView", view);
@@ -657,7 +665,7 @@
   function applySettings(data) {
     if (!data || typeof data !== "object") return;
     if (data.style === "default" || data.style === "pixel" || data.style === "voxel") setStyle(data.style);
-    if (data.view === "21:9" || data.view === "16:9" || data.view === "4:1") setView(data.view);
+    if (normalizeView(data.view)) setView(data.view);
     if (data.fps === 15 || data.fps === 30 || data.fps === 60 || data.fps === 120) targetFps = data.fps;
     if (data.particles === "few" || data.particles === "normal" || data.particles === "many") particleLevel = data.particles;
     if (data.reflections === "off" || data.reflections === "soft" || data.reflections === "full") reflectionLevel = data.reflections;
@@ -752,7 +760,7 @@
   }
 
   function layoutSkyline() {
-    const hs = view === "4:1" ? 0.62 : view === "21:9" ? 0.88 : 1;
+    const hs = layoutView() === "4:1" ? 0.62 : layoutView() === "21:9" ? 0.88 : 1;
     far = placeLayer(0, 0.72 * hs, [
       { kind: "block", w: 10, h: 28, gap: 2 },
       { kind: "tower", w: 8, h: 46, gap: 3 },
@@ -817,7 +825,7 @@
   }
 
   function burst(x, y, count, color, speed, life) {
-    const scale = view === "4:1" ? 0.8 : 1;
+    const scale = layoutView() === "4:1" ? 0.8 : 1;
     count = scaledCount(count);
     for (let i = 0; i < count; i += 1) {
       const ang = (Math.PI * 2 * i) / count + Math.random() * 0.3;
@@ -896,7 +904,7 @@
       heart.start = now - Math.min(heartAge(), heart.fade) * 1000;
       return;
     }
-    heart = { start: now, fade: 2.6, hold: 300 };
+    heart = { start: now, fade: 2.6, hold: 60 };
   }
 
   function heartPoint(t, scale) {
@@ -939,9 +947,9 @@
     const place = look().defaultCel;
     const twilight = scheme === "twilight";
     return {
-      x: innerWidth * (twilight ? (view === "21:9" ? 0.14 : 0.2) : place[0]),
-      y: innerHeight * (twilight ? (view === "4:1" ? 0.2 : view === "21:9" ? 0.16 : 0.15) : place[1]),
-      r: Math.round(20 * defaultScale * (view === "21:9" ? 1.15 : 1)),
+      x: innerWidth * (twilight ? (layoutView() === "21:9" ? 0.14 : 0.2) : place[0]),
+      y: innerHeight * (twilight ? (layoutView() === "4:1" ? 0.2 : layoutView() === "21:9" ? 0.16 : 0.15) : place[1]),
+      r: Math.round(20 * defaultScale * (layoutView() === "21:9" ? 1.15 : 1)),
     };
   }
 
@@ -963,7 +971,7 @@
     if (boatSink > 0.98 && sinking) return null;
     const t = performance.now() / 1000;
     const bob = Math.sin(t * 1.4) * (style === "pixel" ? 1.2 : 2.2);
-    const scale = view === "4:1" ? 0.72 : Math.max(0.85, Math.min(1.25, w / 1600));
+    const scale = layoutView() === "4:1" ? 0.72 : Math.max(0.85, Math.min(1.25, w / 1600));
     return {
       x: boatX,
       y: water + bob + boatSink * 46 * scale,
@@ -1647,7 +1655,7 @@
     const planeW = PIXEL_UFO[0].length;
     const travel = pw + bannerW + planeW + 24;
     const planeX = Math.round(pw + 16 - pose.t * travel);
-    const planeY = Math.round(ph * (view === "4:1" ? 0.12 : 0.14) + pose.bob);
+    const planeY = Math.round(ph * (layoutView() === "4:1" ? 0.12 : 0.14) + pose.bob);
     const ropeY = planeY + 10;
     const x = planeX + planeW + 8;
     const y = ropeY - 5;
@@ -1714,14 +1722,14 @@
     const W = innerWidth;
     const H = innerHeight;
     const text = pose.text;
-    const scale = view === "4:1" ? 2 : 3;
+    const scale = layoutView() === "4:1" ? 2 : 3;
     const bannerW = pixelTextWidth(text, scale) + 18;
     const bannerH = 7 * scale + 14;
-    const s = view === "4:1" ? 0.42 : 0.58;
+    const s = layoutView() === "4:1" ? 0.42 : 0.58;
     const planeSpan = 76 * s * 2;
     const travel = W + bannerW + planeSpan + 80;
     const planeX = W + 40 - pose.t * travel;
-    const y = H * (view === "4:1" ? 0.14 : 0.16) + pose.bob;
+    const y = H * (layoutView() === "4:1" ? 0.14 : 0.16) + pose.bob;
     const cx = planeX + planeSpan * 0.5;
     const cy = y + bannerH * 0.55;
     const x = planeX + planeSpan + 28;
@@ -1748,18 +1756,18 @@
     const W = innerWidth;
     const H = innerHeight;
     const text = pose.text;
-    const fontSize = Math.round((view === "4:1" ? 16 : 20) * Math.max(0.9, defaultScale));
+    const fontSize = Math.round((layoutView() === "4:1" ? 16 : 20) * Math.max(0.9, defaultScale));
     ctx.save();
     ctx.font = `600 ${fontSize}px "Trebuchet MS", "Segoe UI", sans-serif`;
     const bannerW = Math.ceil(ctx.measureText(text).width) + 28;
     const bannerH = fontSize + 16;
-    const boatScale = view === "4:1" ? 0.72 : Math.max(0.85, Math.min(1.25, innerWidth / 1600));
+    const boatScale = layoutView() === "4:1" ? 0.72 : Math.max(0.85, Math.min(1.25, innerWidth / 1600));
     const ufoScale = boatScale * 0.5;
     const rx = 52 * ufoScale;
     const ry = 12 * ufoScale;
     const travel = W + bannerW + rx * 2 + 90;
     const planeX = W + 40 - pose.t * travel;
-    const y = H * (view === "4:1" ? 0.13 : 0.15) + pose.bob;
+    const y = H * (layoutView() === "4:1" ? 0.13 : 0.15) + pose.bob;
     const cx = planeX + rx;
     const cy = y + bannerH * 0.52;
     const x = planeX + rx * 2 + 26;
@@ -1844,9 +1852,36 @@
     drawWinPlane();
   }
 
+  const publicTimers = [];
+
+  function clearPublicTimers() {
+    while (publicTimers.length) clearTimeout(publicTimers.pop());
+  }
+
+  function laterPublic(ms, work) {
+    publicTimers.push(setTimeout(work, ms));
+  }
+
+  function playPublicBlock(event) {
+    clearPublicTimers();
+    beacon = 1;
+    const votes = Math.max(0, Number(event.votes) || 0);
+    const groups = 5;
+    for (let i = 0; i < groups; i += 1) {
+      laterPublic(280 + i * 420, () => lightWindows("cert", Math.max(8, Math.ceil(votes / groups))));
+    }
+    laterPublic(700, () => lightWindows("proposal", 1));
+    if (event.ourVote) laterPublic(1500, () => launch("dud"));
+    if (event.won) laterPublic(2100, () => startWinShow());
+  }
+
   function onEvent(event) {
     if (event.kind === "status") {
       applyStatus(event.status);
+      return;
+    }
+    if (event.kind === "public-block") {
+      playPublicBlock(event);
       return;
     }
     if (event.kind === "our-vote") {
@@ -2327,8 +2362,8 @@
     voxelLamps = [];
     const W = innerWidth;
     const H = innerHeight;
-    const wide = view === "4:1";
-    const ultra = view === "21:9";
+    const wide = layoutView() === "4:1";
+    const ultra = layoutView() === "21:9";
     voxelRows = wide ? 6 : 7;
     isoA = wide
       ? Math.max(16, Math.min(40, H / 21))
@@ -3076,7 +3111,7 @@
     let x = 0;
     let i = 0;
     while (x < innerWidth) {
-      const w = (minW + ((i * 17 + seed) % (maxW - minW + 1))) * defaultScale * (view === "4:1" ? 0.72 : 1);
+      const w = (minW + ((i * 17 + seed) % (maxW - minW + 1))) * defaultScale * (layoutView() === "4:1" ? 0.72 : 1);
       const t = Math.min(1, (x + w * 0.5) / Math.max(1, innerWidth));
       const wave = defaultProfile(t, seed);
       const jitter = ((i * 13 + seed) % 17) / 17;
@@ -3102,8 +3137,8 @@
   }
 
   function layoutDefaultSkyline() {
-    defaultHScale = view === "4:1" ? Math.min(1, innerHeight / 1070) : 1;
-    defaultGround = Math.round(innerHeight * (view === "4:1" ? 0.84 : 0.86));
+    defaultHScale = layoutView() === "4:1" ? Math.min(1, innerHeight / 1070) : 1;
+    defaultGround = Math.round(innerHeight * (layoutView() === "4:1" ? 0.84 : 0.86));
     defaultMoon = null;
     defaultMoonGlow = null;
     defaultHeartGlow = null;
@@ -3252,7 +3287,7 @@
   }
 
   function buildDefaultMoon() {
-    const r = Math.round(20 * defaultScale * (view === "21:9" ? 1.15 : 1));
+    const r = Math.round(20 * defaultScale * (layoutView() === "21:9" ? 1.15 : 1));
     defaultMoon = document.createElement("canvas");
     defaultMoon.width = r * 2 + 4;
     defaultMoon.height = r * 2 + 4;
@@ -3721,7 +3756,7 @@
     applyStatus(data.status);
   }).catch(() => {
     banner.hidden = false;
-    banner.textContent = "The local watcher is not answering.";
+    banner.textContent = "The skyline is not answering.";
   });
 
   const stream = new EventSource("/api/stream");

@@ -48,10 +48,22 @@ PORT = 8765
 PAGE = f"http://{HOST}:{PORT}"
 SETTINGS_URL = f"{PAGE}/api/settings"
 STYLES = (("default", "Slop"), ("pixel", "Pixel"), ("voxel", "Voxel"))
-VIEWS = (("21:9", "21:9"), ("16:9", "16:9"), ("4:1", "4:1"))
+VIEWS = (("desktop", "Desktop"), ("banner", "Banner"))
+
+
+def shown_view(value: str | None) -> str | None:
+    if value in {"banner", "4:1", "wide"}:
+        return "banner"
+    if value in {"desktop", "21:9", "16:9", "standard"}:
+        return "desktop"
+    return None
+
+
+def stored_view(value: str | None) -> str:
+    return "4:1" if value == "banner" else "21:9"
 FPS_CHOICES = ((15, "15"), (30, "30"), (60, "60"), (120, "120"))
 PARTICLE_CHOICES = (("few", "Few"), ("normal", "Normal"), ("many", "Many"))
-REFLECTION_CHOICES = (("off", "Off"), ("soft", "Soft"), ("full", "Full"))
+REFLECTION_CHOICES = (("off", "Off"), ("soft", "Sparse"), ("full", "Full"))
 SCHEME_MODES = (("manual", "One scheme"), ("clock", "Time of day"))
 SCHEMES = (("twilight", "Twilight"), ("dawn", "Dawn"), ("daylight", "Daylight"), ("dusk", "Dusk"))
 LINK = LinuxLink()
@@ -146,7 +158,7 @@ def read_mode() -> str:
     try:
         data = json.loads(MODE_FILE.read_text(encoding="utf-8"))
         mode = data.get("mode")
-        if mode in {"local", "other"}:
+        if mode in {"local", "other", "public"}:
             return mode
     except Exception:
         pass
@@ -164,12 +176,26 @@ def current_page() -> str:
     return PAGE
 
 
+def apply_local_source() -> None:
+    save_settings({"dataSource": "public" if read_mode() == "public" else "local"})
+
+
+def proxy_ready() -> bool:
+    try:
+        with urllib.request.urlopen(LINK.page + "/api/status", timeout=2) as response:
+            return response.status == 200
+    except Exception:
+        return False
+
+
 def ensure_other() -> str | None:
     saved = load_connect(CONNECT_FILE)
     try:
         LINK.configure(saved["address"], saved["password"])
     except ValueError as exc:
         return str(exc)
+    if not proxy_ready():
+        LINK.stop()
     return LINK.start()
 
 
@@ -178,7 +204,13 @@ def ensure_source() -> str | None:
         stop_watcher()
         return ensure_other()
     LINK.stop()
-    return start_watcher()
+    error = start_watcher()
+    if error:
+        return error
+    apply_local_source()
+    if fetch_settings().get("dataSource") != ("public" if read_mode() == "public" else "local"):
+        return "Could not switch the local watcher to this source."
+    return None
 
 
 def source_running() -> bool:
@@ -189,7 +221,7 @@ def source_running() -> bool:
 
 def wait_for_source(seconds: float = 120.0) -> str | None:
     deadline = time.time() + seconds
-    last = "The other computer is not answering."
+    last = "The local network PC is not answering."
     while time.time() < deadline:
         last = ensure_source()
         if not last:
@@ -327,7 +359,7 @@ class Tray:
         stop_wallpaper()
         if read_mode() == "other":
             LINK.stop()
-            notify("Node Visualizer", "Disconnected from the other computer.")
+            notify("Node Visualizer", "Disconnected from the local network PC.")
         else:
             error = stop_watcher()
             if error:
@@ -339,7 +371,7 @@ class Tray:
     def on_settings(self, _item: Gtk.MenuItem) -> None:
         error = ensure_source()
         self.refresh()
-        if error and read_mode() == "local":
+        if error and read_mode() != "other":
             notify("Could not start", error)
             return
         if self.settings_window is not None:
@@ -365,7 +397,7 @@ class SettingsWindow(Gtk.Window):
     def __init__(self, tray: Tray) -> None:
         super().__init__(title="Node Visualizer Settings")
         self.tray = tray
-        self.set_default_size(460, 920)
+        self.set_default_size(560, 920)
         self.set_icon_from_file(str(ICON))
         self.connect("destroy", self.on_destroy)
 
@@ -386,32 +418,38 @@ class SettingsWindow(Gtk.Window):
             "Blue windows: network votes arrived on the network.",
             "Amber windows: a block proposal arrived on the network.",
             "Sailboat: no-block chance. Left is 100%, right is 1%. It sinks at 0%.",
-            "Heart moon: this node sent a heartbeat. It stays for five minutes.",
+            "Heart moon: this node sent a heartbeat. It stays for one minute.",
         ):
             label = Gtk.Label(label=line, xalign=0)
             label.set_line_wrap(True)
             box.pack_start(label, False, False, 0)
 
-        box.pack_start(self.heading("Where the skyline comes from"), False, False, 0)
+        box.pack_start(self.heading("Where the node data comes from"), False, False, 0)
         mode_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.local_mode = Gtk.RadioButton.new_with_label_from_widget(None, "This computer")
-        self.other_mode = Gtk.RadioButton.new_with_label_from_widget(self.local_mode, "Other computer")
+        self.other_mode = Gtk.RadioButton.new_with_label_from_widget(self.local_mode, "Local network PC")
+        self.public_mode = Gtk.RadioButton.new_with_label_from_widget(self.local_mode, "Public address")
         if read_mode() == "other":
             self.other_mode.set_active(True)
+        elif read_mode() == "public":
+            self.public_mode.set_active(True)
         else:
             self.local_mode.set_active(True)
         self.local_mode.connect("toggled", self.on_mode)
+        self.other_mode.connect("toggled", self.on_mode)
+        self.public_mode.connect("toggled", self.on_mode)
         mode_row.pack_start(self.local_mode, False, False, 0)
         mode_row.pack_start(self.other_mode, False, False, 0)
+        mode_row.pack_start(self.public_mode, False, False, 0)
         box.pack_start(mode_row, False, False, 0)
 
         self.other_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         saved = load_connect(CONNECT_FILE)
-        self.other_box.pack_start(Gtk.Label(label="Other computer address", xalign=0), False, False, 0)
+        self.other_box.pack_start(Gtk.Label(label="Local network PC address", xalign=0), False, False, 0)
         self.address = Gtk.Entry()
         self.address.set_text(saved["address"])
         self.other_box.pack_start(self.address, False, False, 0)
-        self.other_box.pack_start(Gtk.Label(label="Password from the other computer", xalign=0), False, False, 0)
+        self.other_box.pack_start(Gtk.Label(label="Password from the local network PC", xalign=0), False, False, 0)
         self.password = Gtk.Entry()
         self.password.set_visibility(False)
         self.password.set_text(saved["password"])
@@ -423,6 +461,19 @@ class SettingsWindow(Gtk.Window):
         self.other_status.set_line_wrap(True)
         self.other_box.pack_start(self.other_status, False, False, 0)
         box.pack_start(self.other_box, False, False, 0)
+
+        self.public_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        public_note = Gtk.Label(label="Algorand address. Separate more than one address with a comma.", xalign=0)
+        public_note.set_line_wrap(True)
+        self.public_box.pack_start(public_note, False, False, 0)
+        self.public_addresses = Gtk.Entry()
+        self.public_addresses.connect("activate", self.on_public_addresses)
+        self.public_addresses.connect("focus-out-event", self.on_public_focus)
+        self.public_box.pack_start(self.public_addresses, False, False, 0)
+        use_addresses = Gtk.Button(label="Use these addresses")
+        use_addresses.connect("clicked", self.on_public_addresses)
+        self.public_box.pack_start(use_addresses, False, False, 0)
+        box.pack_start(self.public_box, False, False, 0)
 
         box.pack_start(self.heading("Desktop background"), False, False, 0)
         background_note = Gtk.Label(
@@ -439,7 +490,7 @@ class SettingsWindow(Gtk.Window):
         self.autostart.connect("toggled", self.on_autostart)
         box.pack_start(self.autostart, False, False, 0)
         autostart_note = Gtk.Label(
-            label="After you log in, start the skyline again. If Other computer is selected, reconnect and put that skyline back on the desktop.",
+            label="After you log in, start the skyline again. If Local network PC is selected, reconnect and put that skyline back on the desktop.",
             xalign=0,
         )
         autostart_note.set_line_wrap(True)
@@ -455,7 +506,7 @@ class SettingsWindow(Gtk.Window):
         box.pack_start(self.heading("Style"), False, False, 0)
         self.style_buttons = self.choice_row(box, STYLES, self.on_style)
 
-        box.pack_start(self.heading("View"), False, False, 0)
+        box.pack_start(self.heading("Aspect Ratio"), False, False, 0)
         self.view_buttons = self.choice_row(box, VIEWS, self.on_view)
 
         box.pack_start(self.heading("Color scheme"), False, False, 0)
@@ -543,7 +594,7 @@ class SettingsWindow(Gtk.Window):
     def refresh_choices(self) -> None:
         data = fetch_settings()
         style = data.get("style") if data.get("style") in dict(STYLES) else "default"
-        view = data.get("view") if data.get("view") in dict(VIEWS) else None
+        view = shown_view(data.get("view"))
         fps = data.get("fps") if data.get("fps") in dict(FPS_CHOICES) else 30
         particles = data.get("particles") if data.get("particles") in dict(PARTICLE_CHOICES) else "normal"
         reflections = data.get("reflections") if data.get("reflections") in dict(REFLECTION_CHOICES) else "full"
@@ -578,12 +629,20 @@ class SettingsWindow(Gtk.Window):
         self.autostart.handler_unblock_by_func(self.on_autostart)
         self.other_status.set_text(LINK.status_text())
         self.remote_note.set_text(remote_help_text())
-        if read_mode() == "other":
+        mode = read_mode()
+        if mode == "other":
             self.other_box.show_all()
+            self.public_box.hide()
+            self.share_heading.hide()
+            self.remote_note.hide()
+        elif mode == "public":
+            self.other_box.hide()
+            self.public_box.show_all()
             self.share_heading.hide()
             self.remote_note.hide()
         else:
             self.other_box.hide()
+            self.public_box.hide()
             self.share_heading.show()
             self.remote_note.show()
         for value, button in self.scheme_mode_buttons.items():
@@ -605,6 +664,10 @@ class SettingsWindow(Gtk.Window):
             self.scheme_time_box.show_all()
         else:
             self.scheme_time_box.hide()
+        if not self.public_addresses.has_focus():
+            saved = str(data.get("publicAddresses") or "")
+            if saved or not self.public_addresses.get_text().strip():
+                self.public_addresses.set_text(saved)
 
     def on_style(self, button: Gtk.ToggleButton, value: str) -> None:
         if not button.get_active():
@@ -619,10 +682,39 @@ class SettingsWindow(Gtk.Window):
         if not button.get_active():
             button.set_active(True)
             return
-        if save_settings({"view": value}) is None:
+        if save_settings({"view": stored_view(value)}) is None:
             notify("Could not save", "Start or connect, then try Settings again.")
             return
         self.refresh_choices()
+
+    def on_public_focus(self, _entry: Gtk.Entry, _event) -> bool:
+        if read_mode() == "public" and self.public_addresses.get_text().strip():
+            self.save_public_addresses(open_page=False)
+        return False
+
+    def save_public_addresses(self, open_page: bool = True) -> None:
+        write_mode("public")
+        self.local_mode.handler_block_by_func(self.on_mode)
+        self.other_mode.handler_block_by_func(self.on_mode)
+        self.public_mode.handler_block_by_func(self.on_mode)
+        self.public_mode.set_active(True)
+        self.local_mode.handler_unblock_by_func(self.on_mode)
+        self.other_mode.handler_unblock_by_func(self.on_mode)
+        self.public_mode.handler_unblock_by_func(self.on_mode)
+        error = ensure_source()
+        if error:
+            notify("Could not start", error)
+            return
+        if save_settings({"dataSource": "public", "publicAddresses": self.public_addresses.get_text().strip()}) is None:
+            notify("Could not use those addresses", "Check the Algorand address, then try again.")
+            return
+        if open_page:
+            webbrowser.open(current_page())
+        self.refresh_choices()
+        self.tray.refresh()
+
+    def on_public_addresses(self, _button=None) -> None:
+        self.save_public_addresses(open_page=True)
 
     def on_fps(self, button: Gtk.ToggleButton, value: int) -> None:
         if not button.get_active():
@@ -701,12 +793,27 @@ class SettingsWindow(Gtk.Window):
             return
         self.refresh_choices()
 
-    def on_mode(self, _button: Gtk.RadioButton) -> None:
-        write_mode("other" if self.other_mode.get_active() else "local")
+    def on_mode(self, button: Gtk.RadioButton) -> None:
+        if not button.get_active():
+            return
+        if self.public_mode.get_active():
+            write_mode("public")
+        elif self.other_mode.get_active():
+            write_mode("other")
+        else:
+            write_mode("local")
+        keep_background = wallpaper_running() or WALLPAPER_FLAG.exists()
         stop_wallpaper()
         error = ensure_source()
         if error:
             notify("Could not switch", error)
+        else:
+            if keep_background:
+                background_error = start_wallpaper()
+                if background_error:
+                    notify("Could not use desktop background", background_error)
+            if read_mode() == "public":
+                webbrowser.open(current_page())
         self.refresh_choices()
         self.tray.refresh()
 
@@ -714,14 +821,18 @@ class SettingsWindow(Gtk.Window):
         save_connect(CONNECT_FILE, self.address.get_text().strip(), self.password.get_text())
         write_mode("other")
         self.local_mode.handler_block_by_func(self.on_mode)
+        self.other_mode.handler_block_by_func(self.on_mode)
+        self.public_mode.handler_block_by_func(self.on_mode)
         self.other_mode.set_active(True)
         self.local_mode.handler_unblock_by_func(self.on_mode)
+        self.other_mode.handler_unblock_by_func(self.on_mode)
+        self.public_mode.handler_unblock_by_func(self.on_mode)
         stop_wallpaper()
         error = ensure_source()
         if error:
             notify("Could not connect", error)
         else:
-            notify("Node Visualizer", "Connected to the other computer.")
+            notify("Node Visualizer", "Connected to the local network PC.")
             webbrowser.open(LINK.page)
         self.refresh_choices()
         self.tray.refresh()

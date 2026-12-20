@@ -1,6 +1,6 @@
 """Connect this computer to a Node Visualizer on another computer.
 
-The other computer still watches the node. This helper remembers the address
+The local network PC still watches the node. This helper remembers the address
 and password, signs in, and serves the skyline here.
 """
 
@@ -27,7 +27,7 @@ USER_AGENT = "NodeVisualizerRemote/1.0"
 def parse_address(raw: str) -> tuple[str, int]:
     text = (raw or "").strip()
     if not text:
-        raise ValueError("Enter the other computer address.")
+        raise ValueError("Enter the local network PC address.")
     if "://" not in text:
         text = "http://" + text
     parsed = urllib.parse.urlparse(text)
@@ -75,7 +75,7 @@ class LinuxLink:
                 return f"Connected to {self.host}:{self.port}"
             if self.host:
                 return "Not connected yet."
-            return "Enter the other computer address and password."
+            return "Enter the local network PC address and password."
 
     def start(self) -> str | None:
         error = self.login()
@@ -102,6 +102,10 @@ class LinuxLink:
                 server.shutdown()
             except Exception:
                 pass
+            try:
+                server.server_close()
+            except Exception:
+                pass
         with self.lock:
             self.cookie = ""
 
@@ -109,9 +113,9 @@ class LinuxLink:
         with self.lock:
             host, port, password = self.host, self.port, self.password
         if not host:
-            return "Enter the other computer address."
+            return "Enter the local network PC address."
         if not password:
-            return "Enter the password from the other computer."
+            return "Enter the password from the local network PC."
         body = urllib.parse.urlencode({"password": password}).encode("utf-8")
         request = urllib.request.Request(
             f"http://{host}:{port}/login",
@@ -127,7 +131,7 @@ class LinuxLink:
             with opener.open(request, timeout=4) as response:
                 cookie = _cookie_from(response.headers.get("Set-Cookie") or "")
                 if response.status not in (200, 303) or not cookie:
-                    self._fail("The other computer did not accept the sign-in.")
+                    self._fail("The local network PC did not accept the sign-in.")
                     return self.last_error
         except urllib.error.HTTPError as exc:
             if exc.code == 401:
@@ -143,10 +147,10 @@ class LinuxLink:
                         self.cookie = cookie
                         self.last_error = ""
                     return None
-            self._fail("The other computer refused the sign-in.")
+            self._fail("The local network PC refused the sign-in.")
             return self.last_error
         except Exception:
-            self._fail("The other computer is not answering.")
+            self._fail("The local network PC is not answering.")
             return self.last_error
         with self.lock:
             self.cookie = cookie
@@ -180,10 +184,10 @@ class LinuxLink:
         except urllib.error.HTTPError as exc:
             if exc.code == 401 and self.login() is None:
                 return self._json(method, path, payload)
-            self._fail("The other computer refused that request.")
+            self._fail("The local network PC refused that request.")
             return None
         except Exception:
-            self._fail("The other computer is not answering.")
+            self._fail("The local network PC is not answering.")
             return None
 
     def _fail(self, message: str) -> None:
@@ -221,7 +225,7 @@ class LinuxLink:
                 "<!DOCTYPE html><html><body style='background:#05070c;color:#e8eef6;"
                 "font-family:Segoe UI,sans-serif;padding:32px'>"
                 f"<h1>Node Visualizer</h1><p>{self.status_text()}</p>"
-                "<p>Open Settings, check the other computer address and password, then try again.</p>"
+                "<p>Open Settings, check the local network PC address and password, then try again.</p>"
                 "</body></html>"
             ).encode("utf-8")
             handler.send_response(503)
@@ -270,9 +274,9 @@ class LinuxLink:
                     handler.wfile.flush()
             conn.close()
         except Exception:
-            self._fail("The other computer is not answering.")
+            self._fail("The local network PC is not answering.")
             try:
-                handler.send_error(502, "Other computer is not answering")
+                handler.send_error(502, "Local network PC is not answering")
             except Exception:
                 pass
 

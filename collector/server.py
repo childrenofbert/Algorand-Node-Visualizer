@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from paths import find_node_dir, infopanel_plugin_dir, node_port, state_dir
+from public_feed import PublicFeed, format_addresses, parse_addresses, read_public_block_json
 
 ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "web"
@@ -40,7 +41,7 @@ PRICE_MAGIC = 1347568433
 PRICE_SCALE = 100_000_000
 PRICE_MAX_AGE_MIN = 180
 STYLES = {"default", "pixel", "voxel"}
-VIEWS = {"21:9", "16:9", "4:1"}
+VIEWS = {"desktop", "banner", "21:9", "16:9", "4:1"}
 FPS_CHOICES = {15, 30, 60, 120}
 PARTICLE_CHOICES = {"few", "normal", "many"}
 REFLECTION_CHOICES = {"off", "soft", "full"}
@@ -69,6 +70,7 @@ login_lock = threading.Lock()
 LOG_CHUNK = 64 * 1024
 LOG_PAUSE = 0.08
 PRICE_URL = "https://api.coingecko.com/api/v3/simple/price?ids=algorand&vs_currencies=usd"
+PUBLIC_FEED = PublicFeed()
 
 state_lock = threading.Lock()
 settings_lock = threading.Lock()
@@ -93,6 +95,14 @@ status: dict[str, Any] = {
 }
 
 
+def normalize_view(view: Any) -> str | None:
+    if view in {"banner", "4:1", "wide"}:
+        return "banner"
+    if view in {"desktop", "21:9", "16:9", "standard"}:
+        return "desktop"
+    return None
+
+
 def default_settings() -> dict[str, Any]:
     return {
         "style": None,
@@ -105,6 +115,8 @@ def default_settings() -> dict[str, Any]:
         "scheme": "twilight",
         "schemeMode": "manual",
         "schemeTimes": {name: dict(span) for name, span in DEFAULT_SCHEME_TIMES.items()},
+        "dataSource": "local",
+        "publicAddresses": "",
     }
 
 
@@ -156,8 +168,9 @@ def read_settings() -> dict[str, Any]:
     reflections = raw.get("reflections")
     if style in STYLES:
         data["style"] = style
-    if view in VIEWS:
-        data["view"] = view
+    chosen = normalize_view(view)
+    if chosen:
+        data["view"] = chosen
     if isinstance(test, int) and test >= 0:
         data["test"] = test
     if isinstance(heartbeat_test, int) and heartbeat_test >= 0:
@@ -175,6 +188,13 @@ def read_settings() -> dict[str, Any]:
     if scheme_mode in SCHEME_MODES:
         data["schemeMode"] = scheme_mode
     data["schemeTimes"] = clean_scheme_times(raw.get("schemeTimes"))
+    source = raw.get("dataSource")
+    if source in {"local", "public"}:
+        data["dataSource"] = source
+    addresses = raw.get("publicAddresses")
+    if isinstance(addresses, str):
+        parsed, error = parse_addresses(addresses) if addresses.strip() else ([], None)
+        data["publicAddresses"] = format_addresses(parsed) if parsed and not error else addresses.strip()
     return data
 
 
@@ -446,15 +466,19 @@ def block_reward_micro(block: dict[str, Any], estimate: bool) -> int:
 def read_win_banner(round_number: int, estimate: bool = False) -> dict[str, Any]:
     payout_micro = None
     if round_number > 0:
-        code, body = node_get(f"/v2/blocks/{int(round_number)}?format=json", timeout=5.0)
-        if code == 200:
-            try:
-                obj = json.loads(body)
-                block = obj.get("block") if isinstance(obj.get("block"), dict) else obj
-                if isinstance(block, dict):
-                    payout_micro = block_reward_micro(block, estimate)
-            except Exception:
-                payout_micro = None
+        block = None
+        if read_settings().get("dataSource") == "public":
+            block = read_public_block_json(round_number)
+        else:
+            code, body = node_get(f"/v2/blocks/{int(round_number)}?format=json", timeout=5.0)
+            if code == 200:
+                try:
+                    obj = json.loads(body)
+                    block = obj.get("block") if isinstance(obj.get("block"), dict) else obj
+                except Exception:
+                    block = None
+        if isinstance(block, dict):
+            payout_micro = block_reward_micro(block, estimate)
     algo = None if payout_micro is None else payout_micro / 1_000_000
     price = refresh_algo_price()
     usd = None if algo is None or price is None else algo * price
@@ -814,6 +838,23 @@ def status_loop(tail: LogTail) -> None:
     last_round = 0
     while True:
         now = time.time()
+        settings = read_settings()
+        if settings.get("dataSource") == "public":
+            PUBLIC_FEED.follow(
+                str(settings.get("publicAddresses") or ""),
+                {
+                    "set_status": set_status,
+                    "publish": publish,
+                    "note_created": note_created,
+                    "note_heartbeat": note_heartbeat,
+                    "announce_win": announce_win_banner,
+                    "no_block": no_block_probability,
+                    "created": last_created_round,
+                    "round": lambda: int(status.get("round") or 0),
+                },
+            )
+            time.sleep(0.8)
+            continue
         snap = read_snapshot()
         panel = infopanel_running()
         if snap and snap.get("_fresh"):
@@ -1049,7 +1090,7 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_error(404)
             return
         length = int(self.headers.get("Content-Length") or 0)
-        if length <= 0 or length > 2048:
+        if length <= 0 or length > 8192:
             self.send_error(400)
             return
         try:
@@ -1071,8 +1112,9 @@ class Handler(SimpleHTTPRequestHandler):
             scheme_mode = incoming.get("schemeMode")
             if style in STYLES:
                 data["style"] = style
-            if view in VIEWS:
-                data["view"] = view
+            chosen_view = normalize_view(view)
+            if chosen_view:
+                data["view"] = chosen_view
             if fps in FPS_CHOICES:
                 data["fps"] = fps
             if particles in PARTICLE_CHOICES:
@@ -1083,6 +1125,19 @@ class Handler(SimpleHTTPRequestHandler):
                 data["scheme"] = scheme
             if scheme_mode in SCHEME_MODES:
                 data["schemeMode"] = scheme_mode
+            source = incoming.get("dataSource")
+            if source in {"local", "public"}:
+                data["dataSource"] = source
+            if "publicAddresses" in incoming:
+                raw_addresses = str(incoming.get("publicAddresses") or "")
+                if raw_addresses.strip():
+                    parsed, error = parse_addresses(raw_addresses)
+                    if error:
+                        self.send_error(400, error)
+                        return
+                    data["publicAddresses"] = format_addresses(parsed)
+                else:
+                    data["publicAddresses"] = ""
             if "schemeTimes" in incoming:
                 data["schemeTimes"] = clean_scheme_times(incoming.get("schemeTimes"))
             if incoming.get("test") is True:
