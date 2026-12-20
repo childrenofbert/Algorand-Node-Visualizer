@@ -2,24 +2,25 @@
 
 A skyline view of Algorand node activity.
 
-The sky stays quiet on purpose. A small burst means this node cast a vote. A medium burst means this node proposed a block. A grand burst means this node won a block proposal. The red antenna lights mean a new block was created. Blue windows show network votes. Amber windows show a network proposal. The sailboat shows the no-block chance. When this node sends a heartbeat, the moon becomes a beating heart for one minute.
+A small firework means this node cast a vote. A medium firework means this node proposed a block. Grand multiple fireworks means this node won a block proposal, and a UFO pulls a banner across the screen with block/reward details.
+
+The red antenna lights mean a new block was created. Blue windows show network votes seen by the node. Amber windows show a network proposal seen by the node. The boat shows the node's current no-block probability (boat at the far left means 100%, far right means 1%, the boat sinks if you hit 0%) . When this node sends a heartbeat, the moon/sun becomes a beating heart for one minute.
 
 This app only reads. It does not change node settings, lock node files, or raise logging.
 
 ## What it can do
 
-Each computer can do any of these:
+Each PC with the app can do any of these:
 
-- Watch the FUNC node on that same computer.
+- Watch the ALGOD node on that same computer.
 - Show and control the visualizer on another computer on the home network. Either machine can be the node host. Windows can watch the node while Linux shows the skyline, or Linux can watch the node while Windows shows the skyline.
-- Follow one or more public Algorand addresses. This does not need a local node.
+- Follow one or more public Algorand node addresses for visualization data. This uses chunks of delayed public data rather than live stream of local data. Public address visualization not need a local node to work.
 
 ## Install on Windows
 
 1. Install [Python](https://www.python.org/downloads/) if it is not already on this PC.
 2. Download this project and open the folder.
 3. Double-click **Start Node Visualizer**.
-4. Click the Node Visualizer icon near the clock, then open **Settings**.
 
 The first start installs the small Windows pieces it needs.
 
@@ -38,7 +39,6 @@ sudo apt install python3 python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0
 python3 tray/tray.py
 ```
 
-4. Click the Node Visualizer icon near the clock, then open **Settings**.
 
 ## Use it
 
@@ -46,9 +46,9 @@ python3 tray/tray.py
 2. For **This computer**, leave the FUNC node running if this machine is the node host.
 3. For **Local network PC**, enter that computer's address and the password from its Settings, then click **Connect**.
 4. For **Public address**, enter the Algorand address, then click **Use these addresses**. Separate more than one address with a comma.
-5. Choose **Open skyline** to see it again later.
+5. Choose **Open skyline** to see it the visualizer in browser.
 
-**This computer** looks for the node in `C:\ProgramData\FUNC\algorand` on Windows and `/usr/share/func/algorand` on Linux.
+**This computer** looks for the node in `C:\ProgramData\FUNC\algorand` on Windows and `/usr/share/func/algorand` on Linux, but a custom directory can be set if needed.
 
 Settings also has style, aspect ratio, color scheme, frame rate, particles, and reflections. Desktop is the usual full-screen skyline. Banner is for a short, wide screen. **Use as desktop background** puts the live skyline behind the desktop. **Start when this computer starts** brings it back after you log in.
 
@@ -64,7 +64,7 @@ A browser on the home network can also open the share address and enter the pass
 
 ## InfoPanel
 
-InfoPanel is optional. If it is open on the node host, install Algorand plugin **1.9.21** so the visualizer can reuse the status InfoPanel already fetched.
+Running InfoPanel with the Algorand Plugin alongside the Node Visualizer is optional. If InfoPanel is open on the node host PC, install Algorand plugin **1.9.21** so the visualizer can reuse the data InfoPanel already fetched rather than having two apps fetching duplicate data.
 
 Get the Windows and Linux plugin files from [AlgorandInfoPanel](https://github.com/childrenofbert/AlgorandInfoPanel). Download the zip for that computer, then in InfoPanel open **Plugins**, choose **Import Plugin**, and select the zip. Do not unzip it first.
 
