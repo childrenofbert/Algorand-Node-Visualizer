@@ -63,7 +63,12 @@ The node host gathers the node data and shares it over your local network. The o
 
 ## InfoPanel
 
-Running InfoPanel with the Algorand Plugin alongside the Node Visualizer is optional. If InfoPanel is open on the node host PC, install Algorand plugin **1.9.21** so the visualizer can reuse the data InfoPanel already fetched rather than having two apps fetching duplicate data.
+To have a steady stream of node data fed into the plugin (rather than chunks of data every 10-15 seconds), then you also need to have InfoPanel with the Algorand plugin running on the node PC.
+
+InfoPanel is an open source app that lets you build custom PC hardware monitor windows/screens. The Windows version that works with most USB panel screens can be found here: https://github.com/emaspa/infopanel-1
+and the Linux version here: https://github.com/emaspa/InfoPanel-linux
+
+The Algorand InfoPanel Plugin  adds various Algorand price data and local node data feeds as available sensors in InfoPanel. Running InfoPanel with the Algorand Plugin alongside the Node Visualizer is optional but greatly improves data availability. With InfoPanel open on the node host PC, install Algorand plugin **1.9.21** so the visualizer can reuse the data InfoPanel already fetches rather than having two apps fetching duplicate data. (InfoPanel is not used at all when visualizing a public node address, only for local node data)
 
 Get the Windows and Linux plugin files from [AlgorandInfoPanel](https://github.com/childrenofbert/AlgorandInfoPanel). Download the zip for that computer, then in InfoPanel open **Plugins**, choose **Import Plugin**, and select the zip. Do not unzip it first.
 
