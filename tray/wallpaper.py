@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Show the Node Visualizer as the Cinnamon desktop background.
 
-This window only displays the local skyline. It does not touch the Algorand node.
+This window only displays the skyline. It does not touch the Algorand node.
 """
 
 from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import os
 import signal
 
 import gi
@@ -17,7 +18,7 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("WebKit2", "4.1")
 from gi.repository import Gdk, GLib, Gtk, WebKit2
 
-PAGE = "http://127.0.0.1:8765/?wallpaper=1"
+PAGE = os.environ.get("NV_WALLPAPER_URL") or "http://127.0.0.1:8765/?wallpaper=1"
 
 
 class XClientMessageEvent(ctypes.Structure):

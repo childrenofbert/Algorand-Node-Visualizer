@@ -1,0 +1,799 @@
+#!/usr/bin/env python3
+"""Windows tray control for Node Visualizer.
+
+Watches a node on this computer, or shows and controls the Linux computer.
+It does not change Algorand node settings.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import webbrowser
+from pathlib import Path
+import tkinter as tk
+from tkinter import ttk
+
+import pystray
+from PIL import Image
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "collector"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from paths import find_node_dir, looks_like_data, state_dir  # noqa: E402
+from remote_view import LinuxLink, load_connect, port_open, save_connect  # noqa: E402
+
+ICON = ROOT / "tray" / "icon.png"
+SERVER = ROOT / "collector" / "server.py"
+WALLPAPER = ROOT / "tray" / "wallpaper_win.py"
+STATE = state_dir()
+PID_FILE = STATE / "watcher.pid"
+LOG_FILE = STATE / "watcher.log"
+LOCK_FILE = STATE / "tray.lock"
+WALLPAPER_PID = STATE / "wallpaper.pid"
+WALLPAPER_FLAG = STATE / "wallpaper.on"
+WALLPAPER_LOG = STATE / "wallpaper.log"
+MODE_FILE = STATE / "windows-mode.json"
+CONNECT_FILE = STATE / "linux-connect.json"
+AUTOSTART_LINK = (
+    Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
+    / "Microsoft"
+    / "Windows"
+    / "Start Menu"
+    / "Programs"
+    / "Startup"
+    / "Node Visualizer.lnk"
+)
+HOST = "127.0.0.1"
+PORT = 8765
+PAGE = f"http://{HOST}:{PORT}"
+SETTINGS_URL = f"{PAGE}/api/settings"
+STYLES = (("default", "Slop"), ("pixel", "Pixel"), ("voxel", "Voxel"))
+VIEWS = (("21:9", "21:9"), ("16:9", "16:9"), ("4:1", "4:1"))
+FPS_CHOICES = ((15, "15"), (30, "30"), (60, "60"), (120, "120"))
+PARTICLE_CHOICES = (("few", "Few"), ("normal", "Normal"), ("many", "Many"))
+REFLECTION_CHOICES = (("off", "Off"), ("soft", "Soft"), ("full", "Full"))
+SCHEME_MODES = (("manual", "One scheme"), ("clock", "Time of day"))
+SCHEMES = (("twilight", "Twilight"), ("dawn", "Dawn"), ("daylight", "Daylight"), ("dusk", "Dusk"))
+DEFAULT_SCHEME_TIMES = {
+    "dawn": {"start": "06:00", "end": "09:00"},
+    "daylight": {"start": "09:00", "end": "17:00"},
+    "dusk": {"start": "17:00", "end": "20:00"},
+    "twilight": {"start": "20:00", "end": "06:00"},
+}
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+LINK = LinuxLink()
+
+
+def python_exe() -> str:
+    exe = Path(sys.executable)
+    if exe.name.lower() == "pythonw.exe":
+        candidate = exe.with_name("python.exe")
+        if candidate.exists():
+            return str(candidate)
+    return str(exe)
+
+
+def read_mode() -> str:
+    try:
+        data = json.loads(MODE_FILE.read_text(encoding="utf-8"))
+        mode = data.get("mode")
+        if mode in {"local", "linux"}:
+            return mode
+    except Exception:
+        pass
+    return "local" if looks_like_data(find_node_dir()) else "linux"
+
+
+def write_mode(mode: str) -> None:
+    STATE.mkdir(parents=True, exist_ok=True)
+    MODE_FILE.write_text(json.dumps({"mode": mode}), encoding="utf-8")
+
+
+def pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+    except Exception:
+        return False
+
+
+def read_pid(path: Path) -> int:
+    try:
+        return int(path.read_text(encoding="utf-8").strip())
+    except Exception:
+        return 0
+
+
+def local_port_open() -> bool:
+    try:
+        with socket.create_connection((HOST, PORT), timeout=0.3):
+            return True
+    except OSError:
+        return False
+
+
+def watcher_running() -> bool:
+    return pid_alive(read_pid(PID_FILE)) and local_port_open()
+
+
+def start_watcher() -> str | None:
+    if watcher_running():
+        return None
+    if local_port_open() and not pid_alive(read_pid(PID_FILE)):
+        return "Port 8765 is already in use by another program."
+    STATE.mkdir(parents=True, exist_ok=True)
+    log = open(LOG_FILE, "ab")
+    proc = subprocess.Popen(
+        [python_exe(), str(SERVER)],
+        cwd=str(ROOT / "collector"),
+        stdout=log,
+        stderr=log,
+        creationflags=CREATE_NO_WINDOW,
+    )
+    PID_FILE.write_text(str(proc.pid), encoding="utf-8")
+    for _ in range(40):
+        if watcher_running():
+            return None
+        if proc.poll() is not None:
+            return "The watcher stopped right after starting. See watcher.log."
+        time.sleep(0.1)
+    return "The watcher did not become ready."
+
+
+def stop_watcher() -> str | None:
+    pid = read_pid(PID_FILE)
+    if pid_alive(pid):
+        try:
+            os.kill(pid, 15)
+        except OSError:
+            pass
+        for _ in range(30):
+            if not pid_alive(pid):
+                break
+            time.sleep(0.1)
+        if pid_alive(pid):
+            try:
+                os.kill(pid, 9)
+            except OSError:
+                pass
+    PID_FILE.unlink(missing_ok=True)
+    if watcher_running():
+        return "The watcher did not stop."
+    return None
+
+
+def wallpaper_running() -> bool:
+    return pid_alive(read_pid(WALLPAPER_PID))
+
+
+def current_page() -> str:
+    if read_mode() == "linux":
+        return LINK.page
+    return PAGE
+
+
+def start_wallpaper() -> str | None:
+    if wallpaper_running():
+        WALLPAPER_FLAG.write_text("on", encoding="utf-8")
+        return None
+    error = ensure_source()
+    if error:
+        return error
+    STATE.mkdir(parents=True, exist_ok=True)
+    log = open(WALLPAPER_LOG, "ab")
+    env = os.environ.copy()
+    env["NV_WALLPAPER_URL"] = current_page() + "/?wallpaper=1"
+    proc = subprocess.Popen(
+        [python_exe(), str(WALLPAPER)],
+        cwd=str(ROOT),
+        stdout=log,
+        stderr=log,
+        env=env,
+        creationflags=CREATE_NO_WINDOW,
+    )
+    WALLPAPER_PID.write_text(str(proc.pid), encoding="utf-8")
+    for _ in range(40):
+        if wallpaper_running():
+            WALLPAPER_FLAG.write_text("on", encoding="utf-8")
+            return None
+        if proc.poll() is not None:
+            return "The desktop background stopped right after starting."
+        time.sleep(0.1)
+    return "The desktop background did not become ready."
+
+
+def stop_wallpaper() -> None:
+    pid = read_pid(WALLPAPER_PID)
+    if pid_alive(pid):
+        try:
+            os.kill(pid, 15)
+        except OSError:
+            pass
+        for _ in range(20):
+            if not pid_alive(pid):
+                break
+            time.sleep(0.1)
+        if pid_alive(pid):
+            try:
+                os.kill(pid, 9)
+            except OSError:
+                pass
+    WALLPAPER_PID.unlink(missing_ok=True)
+    WALLPAPER_FLAG.unlink(missing_ok=True)
+
+
+def ensure_linux() -> str | None:
+    saved = load_connect(CONNECT_FILE, "192.168.50.134")
+    try:
+        LINK.configure(saved["address"], saved["password"])
+    except ValueError as exc:
+        return str(exc)
+    return LINK.start()
+
+
+def ensure_source() -> str | None:
+    if read_mode() == "linux":
+        stop_watcher()
+        return ensure_linux()
+    LINK.stop()
+    return start_watcher()
+
+
+def source_running() -> bool:
+    if read_mode() == "linux":
+        return LINK.connected() or port_open(8766)
+    return watcher_running()
+
+
+def fetch_settings() -> dict:
+    if read_mode() == "linux":
+        return LINK.fetch_settings()
+    try:
+        with urllib.request.urlopen(SETTINGS_URL, timeout=1.5) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_settings(payload: dict) -> dict | None:
+    if read_mode() == "linux":
+        return LINK.save_settings(payload)
+    body = json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(
+        SETTINGS_URL,
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=1.5) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        return data if isinstance(data, dict) else None
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+        return None
+
+
+def lan_address() -> str:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("192.168.50.1", 80))
+        return sock.getsockname()[0]
+    except OSError:
+        return "this computer"
+    finally:
+        sock.close()
+
+
+def remote_help_text() -> str:
+    password_path = STATE / "remote-password"
+    try:
+        password = password_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        password = ""
+    if not password:
+        return "Start this computer's watcher, then open Settings again to see the other-computer address and password."
+    return f"On the other computer, open http://{lan_address()}:{PORT} and enter this password: {password}"
+
+
+def pythonw_exe() -> str:
+    exe = Path(sys.executable)
+    if exe.name.lower() == "python.exe":
+        candidate = exe.with_name("pythonw.exe")
+        if candidate.exists():
+            return str(candidate)
+    return str(exe)
+
+
+def autostart_enabled() -> bool:
+    return AUTOSTART_LINK.exists()
+
+
+def set_autostart(enabled: bool) -> str | None:
+    if not enabled:
+        AUTOSTART_LINK.unlink(missing_ok=True)
+        return None
+    AUTOSTART_LINK.parent.mkdir(parents=True, exist_ok=True)
+    script = ROOT / "tray" / "windows_tray.py"
+    command = (
+        "$s = (New-Object -ComObject WScript.Shell).CreateShortcut([string]$env:NV_LINK); "
+        "$s.TargetPath = [string]$env:NV_TARGET; "
+        "$s.Arguments = [string]$env:NV_ARGS; "
+        "$s.WorkingDirectory = [string]$env:NV_WORKDIR; "
+        "$s.WindowStyle = 7; "
+        "$s.Save()"
+    )
+    env = os.environ.copy()
+    env["NV_LINK"] = str(AUTOSTART_LINK)
+    env["NV_TARGET"] = pythonw_exe()
+    env["NV_ARGS"] = f'"{script}" --autostart'
+    env["NV_WORKDIR"] = str(ROOT)
+    try:
+        subprocess.check_call(
+            ["powershell", "-NoProfile", "-Command", command],
+            env=env,
+            creationflags=CREATE_NO_WINDOW,
+        )
+    except Exception:
+        return "Could not add Node Visualizer to Windows startup."
+    if not AUTOSTART_LINK.exists():
+        return "Could not add Node Visualizer to Windows startup."
+    return None
+
+
+def wait_for_source(seconds: float = 120.0) -> str | None:
+    deadline = time.time() + seconds
+    last = "The Linux computer is not answering."
+    while time.time() < deadline:
+        last = ensure_source()
+        if not last:
+            return None
+        time.sleep(3)
+    return last
+
+
+def already_running() -> bool:
+    STATE.mkdir(parents=True, exist_ok=True)
+    if LOCK_FILE.exists():
+        pid = read_pid(LOCK_FILE)
+        if pid_alive(pid):
+            return True
+    LOCK_FILE.write_text(str(os.getpid()), encoding="utf-8")
+    return False
+
+
+class SettingsWindow:
+    def __init__(self, tray: "TrayApp") -> None:
+        self.tray = tray
+        self.win = tk.Toplevel()
+        self.win.title("Node Visualizer Settings")
+        self.win.geometry("500x860")
+        self.win.protocol("WM_DELETE_WINDOW", self.close)
+        canvas = tk.Canvas(self.win, highlightthickness=0)
+        scroll = ttk.Scrollbar(self.win, orient="vertical", command=canvas.yview)
+        self.body = ttk.Frame(canvas, padding=16)
+        self.body.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.create_window((0, 0), window=self.body, anchor="nw")
+        canvas.configure(yscrollcommand=scroll.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+
+        self._heading("What you are seeing")
+        for line in (
+            "Small burst: this node cast a vote.",
+            "Medium burst: this node proposed a block.",
+            "Grand burst: this node won a block proposal.",
+            "Red antenna light: a new block was created.",
+            "Blue windows: network votes arrived on the network.",
+            "Amber windows: a block proposal arrived on the network.",
+            "Sailboat: no-block chance. Left is 100%, right is 1%. It sinks at 0%.",
+            "Heart moon: this node sent a heartbeat. It stays for five minutes.",
+        ):
+            ttk.Label(self.body, text=line, wraplength=440).pack(anchor="w")
+
+        self._heading("Where the skyline comes from")
+        self.mode = tk.StringVar(value=read_mode())
+        mode_row = ttk.Frame(self.body)
+        mode_row.pack(fill="x", pady=4)
+        ttk.Radiobutton(mode_row, text="This computer", value="local", variable=self.mode, command=self.on_mode).pack(side="left", padx=(0, 12))
+        ttk.Radiobutton(mode_row, text="Linux computer", value="linux", variable=self.mode, command=self.on_mode).pack(side="left")
+
+        self.linux_box = ttk.Frame(self.body)
+        self.linux_box.pack(fill="x", pady=6)
+        saved = load_connect(CONNECT_FILE, "192.168.50.134")
+        ttk.Label(self.linux_box, text="Linux address").pack(anchor="w")
+        self.address = ttk.Entry(self.linux_box)
+        self.address.insert(0, saved["address"])
+        self.address.pack(fill="x")
+        ttk.Label(self.linux_box, text="Password from the Linux computer").pack(anchor="w", pady=(8, 0))
+        self.password = ttk.Entry(self.linux_box, show="*")
+        self.password.insert(0, saved["password"])
+        self.password.pack(fill="x")
+        ttk.Button(self.linux_box, text="Connect", command=self.on_connect).pack(anchor="w", pady=8)
+        self.linux_status = ttk.Label(self.linux_box, text=LINK.status_text(), wraplength=440)
+        self.linux_status.pack(anchor="w")
+
+        self._heading("Desktop background")
+        ttk.Label(
+            self.body,
+            text="Put the live skyline behind your windows and desktop icons. After sleep or a display change, turn it on again if it disappears.",
+            wraplength=440,
+        ).pack(anchor="w")
+        self.background_button = ttk.Button(self.body, text="Use as desktop background", command=self.on_background)
+        self.background_button.pack(anchor="w", pady=6)
+        self.autostart = tk.BooleanVar(value=autostart_enabled())
+        ttk.Checkbutton(
+            self.body,
+            text="Start when this PC starts",
+            variable=self.autostart,
+            command=self.on_autostart,
+        ).pack(anchor="w", pady=(8, 0))
+        ttk.Label(
+            self.body,
+            text="After you log in, reconnect to the Linux skyline and put it back on the desktop. The Linux computer needs to stay on.",
+            wraplength=440,
+        ).pack(anchor="w")
+
+        self.local_share = ttk.Frame(self.body)
+        self.local_share.pack(fill="x")
+        self._heading("Other computer", parent=self.local_share)
+        self.share_note = ttk.Label(self.local_share, text=remote_help_text(), wraplength=440)
+        self.share_note.pack(anchor="w")
+
+        self._heading("Style")
+        self.style = tk.StringVar()
+        self._choices(STYLES, self.style, self.on_style)
+        self._heading("View")
+        self.view = tk.StringVar()
+        self._choices(VIEWS, self.view, self.on_view)
+        self._heading("Color scheme")
+        ttk.Label(self.body, text="Keep one scheme, or let the colors follow the time of day. Times use this computer's clock.", wraplength=440).pack(anchor="w")
+        self.scheme_mode = tk.StringVar()
+        self._choices(SCHEME_MODES, self.scheme_mode, self.on_scheme_mode)
+        self.scheme = tk.StringVar()
+        self._choices(SCHEMES, self.scheme, self.on_scheme)
+        self.time_box = ttk.Frame(self.body)
+        self.time_box.pack(fill="x", pady=4)
+        self.time_entries = {}
+        for value, label in SCHEMES:
+            row = ttk.Frame(self.time_box)
+            row.pack(fill="x", pady=2)
+            ttk.Label(row, text=label, width=10).pack(side="left")
+            start = ttk.Entry(row, width=7)
+            end = ttk.Entry(row, width=7)
+            start.pack(side="left")
+            ttk.Label(row, text=" to ").pack(side="left")
+            end.pack(side="left")
+            start.bind("<FocusOut>", self.on_scheme_times)
+            end.bind("<FocusOut>", self.on_scheme_times)
+            start.bind("<Return>", self.on_scheme_times)
+            end.bind("<Return>", self.on_scheme_times)
+            self.time_entries[value] = (start, end)
+        self.time_note = ttk.Label(self.time_box, text="Each scheme needs a start and end, like 06:00. A range can cross midnight.", wraplength=440)
+        self.time_note.pack(anchor="w")
+
+        self._heading("Frame rate")
+        ttk.Label(self.body, text="Lower is easier on the computer. 120 only helps if the screen can show it.", wraplength=440).pack(anchor="w")
+        self.fps = tk.StringVar()
+        self._choices(tuple((str(v), lab) for v, lab in FPS_CHOICES), self.fps, self.on_fps)
+        self._heading("Particles")
+        ttk.Label(self.body, text="How many sparks appear in the fireworks.", wraplength=440).pack(anchor="w")
+        self.particles = tk.StringVar()
+        self._choices(PARTICLE_CHOICES, self.particles, self.on_particles)
+        self._heading("Reflections")
+        ttk.Label(self.body, text="The mirrored skyline and lights on the water.", wraplength=440).pack(anchor="w")
+        self.reflections = tk.StringVar()
+        self._choices(REFLECTION_CHOICES, self.reflections, self.on_reflections)
+        ttk.Button(self.body, text="Test Block Win Animation", command=self.on_test).pack(anchor="w", pady=(12, 4))
+        ttk.Button(self.body, text="Test Heartbeat Animation", command=self.on_heartbeat_test).pack(anchor="w")
+        self.refresh_choices()
+        self._toggle_mode_boxes()
+
+    def _heading(self, text: str, parent: tk.Misc | None = None) -> None:
+        ttk.Label(parent or self.body, text=text, font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(14, 4))
+
+    def _choices(self, choices: tuple, variable: tk.StringVar, command) -> None:
+        row = ttk.Frame(self.body)
+        row.pack(fill="x", pady=2)
+        for value, label in choices:
+            ttk.Radiobutton(row, text=label, value=str(value), variable=variable, command=command).pack(side="left", padx=(0, 8))
+
+    def _toggle_mode_boxes(self) -> None:
+        if self.mode.get() == "linux":
+            self.linux_box.pack(fill="x", pady=6)
+            self.local_share.pack_forget()
+        else:
+            self.linux_box.pack_forget()
+            self.local_share.pack(fill="x")
+            self.share_note.configure(text=remote_help_text())
+
+    def refresh_choices(self) -> None:
+        data = fetch_settings()
+        self.style.set(data.get("style") if data.get("style") in dict(STYLES) else "default")
+        view = data.get("view") if data.get("view") in dict(VIEWS) else ""
+        self.view.set(view or "")
+        self.fps.set(str(data.get("fps") if data.get("fps") in dict(FPS_CHOICES) else 30))
+        self.particles.set(data.get("particles") if data.get("particles") in dict(PARTICLE_CHOICES) else "normal")
+        self.reflections.set(data.get("reflections") if data.get("reflections") in dict(REFLECTION_CHOICES) else "full")
+        self.scheme_mode.set(data.get("schemeMode") if data.get("schemeMode") in dict(SCHEME_MODES) else "manual")
+        self.scheme.set(data.get("scheme") if data.get("scheme") in dict(SCHEMES) else "twilight")
+        times = data.get("schemeTimes") if isinstance(data.get("schemeTimes"), dict) else DEFAULT_SCHEME_TIMES
+        for value, (start, end) in self.time_entries.items():
+            span = times.get(value) if isinstance(times.get(value), dict) else DEFAULT_SCHEME_TIMES[value]
+            if self.win.focus_get() not in (start, end):
+                start.delete(0, "end")
+                start.insert(0, str(span.get("start") or DEFAULT_SCHEME_TIMES[value]["start"]))
+                end.delete(0, "end")
+                end.insert(0, str(span.get("end") or DEFAULT_SCHEME_TIMES[value]["end"]))
+        if self.scheme_mode.get() == "clock":
+            self.time_box.pack(fill="x", pady=4)
+        else:
+            self.time_box.pack_forget()
+        self.background_button.configure(text="Stop desktop background" if wallpaper_running() else "Use as desktop background")
+        self.autostart.set(autostart_enabled())
+        self.linux_status.configure(text=LINK.status_text())
+        self._toggle_mode_boxes()
+
+    def on_mode(self) -> None:
+        write_mode(self.mode.get())
+        stop_wallpaper()
+        error = ensure_source()
+        if error:
+            self.tray.notify("Could not switch", error)
+        self.refresh_choices()
+        self.tray.refresh()
+
+    def on_connect(self) -> None:
+        save_connect(CONNECT_FILE, self.address.get().strip(), self.password.get())
+        write_mode("linux")
+        self.mode.set("linux")
+        error = ensure_linux()
+        if error:
+            self.tray.notify("Could not connect", error)
+        else:
+            self.tray.notify("Node Visualizer", "Connected to the Linux computer.")
+            webbrowser.open(LINK.page)
+        self.refresh_choices()
+        self.tray.refresh()
+
+    def _save(self, payload: dict) -> bool:
+        if save_settings(payload) is None:
+            self.tray.notify("Could not save", "Start or connect, then try Settings again.")
+            return False
+        self.refresh_choices()
+        return True
+
+    def on_style(self) -> None:
+        self._save({"style": self.style.get()})
+
+    def on_view(self) -> None:
+        self._save({"view": self.view.get()})
+
+    def on_fps(self) -> None:
+        self._save({"fps": int(self.fps.get())})
+
+    def on_particles(self) -> None:
+        self._save({"particles": self.particles.get()})
+
+    def on_reflections(self) -> None:
+        self._save({"reflections": self.reflections.get()})
+
+    def on_scheme_mode(self) -> None:
+        self._save({"schemeMode": self.scheme_mode.get()})
+
+    def on_scheme(self) -> None:
+        self._save({"scheme": self.scheme.get(), "schemeMode": "manual"})
+
+    def on_scheme_times(self, _event=None) -> None:
+        times = {}
+        for value, (start, end) in self.time_entries.items():
+            start_text = clean_clock(start.get())
+            end_text = clean_clock(end.get())
+            if not start_text or not end_text or start_text == end_text:
+                self.time_note.configure(text="Use times like 06:00, and make each start different from its end.")
+                return
+            times[value] = {"start": start_text, "end": end_text}
+        if save_settings({"schemeTimes": times}) is None:
+            self.tray.notify("Could not save", "Start or connect, then try Settings again.")
+            return
+        self.time_note.configure(text="Each scheme needs a start and end, like 06:00. A range can cross midnight.")
+
+    def on_background(self) -> None:
+        if wallpaper_running():
+            stop_wallpaper()
+        else:
+            error = start_wallpaper()
+            if error:
+                self.tray.notify("Could not use desktop background", error)
+                return
+        self.refresh_choices()
+
+    def on_autostart(self) -> None:
+        enabled = bool(self.autostart.get())
+        error = set_autostart(enabled)
+        if error:
+            self.autostart.set(autostart_enabled())
+            self.tray.notify("Could not change startup", error)
+            return
+        if enabled:
+            WALLPAPER_FLAG.write_text("on", encoding="utf-8")
+            if not wallpaper_running():
+                start_wallpaper()
+            self.tray.notify("Node Visualizer", "This PC will start the skyline after you log in.")
+        else:
+            self.tray.notify("Node Visualizer", "This PC will not start the skyline by itself.")
+        self.refresh_choices()
+
+    def on_test(self) -> None:
+        if save_settings({"test": True}) is None:
+            self.tray.notify("Could not play", "Open the skyline, then try again.")
+
+    def on_heartbeat_test(self) -> None:
+        if save_settings({"heartbeatTest": True}) is None:
+            self.tray.notify("Could not play", "Open the skyline, then try again.")
+
+    def close(self) -> None:
+        self.tray.settings = None
+        self.win.destroy()
+
+
+def clean_clock(value: str) -> str | None:
+    parts = value.strip().split(":")
+    if len(parts) != 2:
+        return None
+    try:
+        hour = int(parts[0])
+        minute = int(parts[1])
+    except ValueError:
+        return None
+    if hour < 0 or hour > 23 or minute < 0 or minute > 59:
+        return None
+    return f"{hour:02d}:{minute:02d}"
+
+
+class TrayApp:
+    def __init__(self) -> None:
+        self.settings: SettingsWindow | None = None
+        self.root = tk.Tk()
+        self.root.withdraw()
+        image = Image.open(ICON)
+        self.icon = pystray.Icon(
+            "node-visualizer",
+            image,
+            "Node Visualizer",
+            menu=pystray.Menu(
+                pystray.MenuItem(lambda _item: self.status_label(), None, enabled=False),
+                pystray.MenuItem("Open skyline", self.on_open),
+                pystray.MenuItem("Start", self.on_start),
+                pystray.MenuItem("Stop", self.on_stop),
+                pystray.MenuItem("Settings", self.on_settings),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem("Close tray", self.on_quit),
+            ),
+        )
+
+    def status_label(self) -> str:
+        if read_mode() == "linux":
+            return LINK.status_text()
+        return "Running" if watcher_running() else "Stopped"
+
+    def notify(self, title: str, body: str) -> None:
+        try:
+            self.icon.notify(body, title)
+        except Exception:
+            pass
+
+    def refresh(self) -> None:
+        try:
+            self.icon.update_menu()
+        except Exception:
+            pass
+
+    def on_start(self, _icon=None, _item=None) -> None:
+        error = ensure_source()
+        self.refresh()
+        if error:
+            self.notify("Could not start", error)
+        else:
+            self.notify("Node Visualizer", "Ready.")
+
+    def on_stop(self, _icon=None, _item=None) -> None:
+        stop_wallpaper()
+        if read_mode() == "linux":
+            LINK.stop()
+            self.notify("Node Visualizer", "Disconnected from the Linux computer.")
+        else:
+            error = stop_watcher()
+            if error:
+                self.notify("Could not stop", error)
+            else:
+                self.notify("Node Visualizer", "Watcher stopped.")
+        self.refresh()
+
+    def on_settings(self, _icon=None, _item=None) -> None:
+        error = ensure_source()
+        if error and read_mode() == "local":
+            self.notify("Could not start", error)
+            return
+        self.root.after(0, self._show_settings)
+
+    def _show_settings(self) -> None:
+        if self.settings is not None:
+            self.settings.win.lift()
+            self.settings.refresh_choices()
+            return
+        self.settings = SettingsWindow(self)
+
+    def on_open(self, _icon=None, _item=None) -> None:
+        error = ensure_source()
+        if error:
+            self.notify("Could not open", error)
+            if read_mode() == "linux":
+                self.root.after(0, self._show_settings)
+            return
+        webbrowser.open(current_page())
+
+    def on_quit(self, _icon=None, _item=None) -> None:
+        stop_wallpaper()
+        LINK.stop()
+        self.icon.stop()
+        self.root.after(0, self.root.destroy)
+
+    def run(self) -> None:
+        self.icon.run_detached()
+        self.root.mainloop()
+
+
+def retry_wallpaper() -> None:
+    while True:
+        if not WALLPAPER_FLAG.exists():
+            return
+        if not ensure_source() and not start_wallpaper():
+            return
+        time.sleep(5)
+
+
+def main() -> None:
+    autostart = "--autostart" in sys.argv
+    error = wait_for_source() if autostart else ensure_source()
+    if already_running():
+        if not error and not autostart:
+            webbrowser.open(current_page())
+        return
+    app = TrayApp()
+    if error:
+        app.notify("Node Visualizer", error)
+        if not autostart:
+            app.root.after(200, app._show_settings)
+    elif not autostart:
+        webbrowser.open(current_page())
+    try:
+        if WALLPAPER_FLAG.exists() and not error:
+            start_wallpaper()
+        elif autostart and error:
+            threading.Thread(target=retry_wallpaper, daemon=True).start()
+        app.run()
+    finally:
+        try:
+            if LOCK_FILE.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                LOCK_FILE.unlink(missing_ok=True)
+        except Exception:
+            pass
+        LINK.stop()
+
+
+if __name__ == "__main__":
+    main()

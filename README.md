@@ -1,6 +1,6 @@
 # Algorand Node Visualizer
 
-A localhost view of this computer's Algorand node.
+A view of Algorand node activity as a skyline.
 
 The sky stays quiet on purpose. A small burst means this node cast a vote. A medium burst means this node proposed a block. A grand burst means this node won a block proposal. The red antenna lights mean a new block was created. Blue windows show network votes arriving. Amber windows show a network proposal. The sailboat shows the no-block chance: it starts on the left at 100%, reaches the right at 1%, and sinks at 0%. When this node sends a heartbeat, the moon fades into a softly beating heart for five minutes, then fades back.
 
@@ -8,35 +8,72 @@ Style, view, graphics, color scheme, and the test animations are in the tray men
 
 Color schemes are Twilight, Dawn, Daylight, and Dusk. Keep one scheme, or let the colors follow the time of day. Each scheme can have its own start and end time, and a range can cross midnight. Scheme changes fade over about six seconds. Activity colors stay the same in every scheme.
 
-On this Linux desktop, Settings also has **Use as desktop background**. That puts the live skyline behind windows. **Stop desktop background** turns it off. The background uses the same style, view, and color scheme as the browser view.
+The chosen style, view, graphics, and color scheme are remembered.
 
-The chosen style, view, graphics, and color scheme are remembered on this computer.
+The node comes first. This app only reads. It does not change node settings, lock node files, or raise logging.
 
-The node comes first. This app only reads. It does not change node settings, lock node files, or raise logging. This first version looks for the node in `/usr/share/func/algorand`.
+## Windows
 
-## Open it
+This Windows copy can do two jobs:
 
-1. Leave the Algorand node running.
-2. Start the tray with `python3 tray/tray.py` from this folder. That starts the watcher and opens the skyline.
-3. Click the Node Visualizer icon near the clock for **Settings**, **Stop**, or to open the skyline again.
-4. Choose **Stop** when you want the watcher off.
+- Watch a FUNC node on this computer. It looks in the usual FUNC folder, `C:\ProgramData\FUNC\algorand`, and follows a moved data folder if FUNC left a pointer.
+- Show and control the Linux computer on this home network. The Linux computer still watches the node. This computer remembers the address and password, opens the skyline, and can change the same settings.
 
-The app does not start when you log in. **Close tray** only hides the icon. It does not stop the watcher. Start the tray again to bring the icon back.
+### Open it
 
-The watcher can also be started with `./run.sh`. The page is [http://127.0.0.1:8765](http://127.0.0.1:8765).
+1. Double-click **Start Node Visualizer**.
+2. Click the Node Visualizer icon near the clock.
+3. Open **Settings**.
+4. Choose **This computer** or **Linux computer**.
+5. For the Linux computer, enter the address and the password from that computer, then click **Connect**.
+6. Choose **Open skyline** to see it again later. The saved password is used, so the password page should not appear.
+7. Choose **Stop** when you want this computer to stop watching or disconnect.
+
+Settings has **Start when this PC starts**. Turn that on if this computer should reconnect to the Linux skyline after you log in and put it back on the desktop. The Linux computer needs to stay on. **Close tray** only hides the icon. It does not stop a local watcher. Start the tray again to bring the icon back.
+
+If InfoPanel is open on this computer, install Algorand plugin **1.9.21** so the visualizer can reuse the status InfoPanel already fetched.
+
+### Desktop background
+
+Settings has **Use as desktop background**. That puts the live skyline behind windows and desktop icons. **Stop desktop background** turns it off.
+
+On Windows this is a live window behind the desktop, not a normal still wallpaper. After sleep, a display change, or some Windows updates, turn it on again if it disappears. Fullscreen apps cover it. The usual view is still **Open skyline**.
+
+## Linux
+
+This Linux copy can do two jobs:
+
+- Watch a FUNC node on this computer. It looks in `/usr/share/func/algorand`.
+- Show and control another computer on this home network. That other computer still watches the node. This computer remembers the address and password, opens the skyline, and can change the same settings.
+
+On Linux, start the tray with `python3 tray/tray.py` from this folder. Settings also has **Use as desktop background** for that Linux desktop.
+
+1. Leave the Algorand node running if this computer is watching the node.
+2. Start the tray with `python3 tray/tray.py`.
+3. Click the Node Visualizer icon near the clock and open **Settings**.
+4. Choose **This computer** or **Other computer**.
+5. For the other computer, enter the address and the password from that computer, then click **Connect**.
+6. Choose **Open skyline** to see it again later. The saved password is used, so the password page should not appear.
+7. Choose **Stop** when you want this computer to stop watching or disconnect.
+
+Settings has **Start when this computer starts**. Turn that on if this computer should start the skyline again after you log in. If **Other computer** is selected, it reconnects and can put that skyline back on the desktop. The other computer needs to stay on.
+
+The watcher can also be started with `./run.sh`. The page on this computer is [http://127.0.0.1:8765](http://127.0.0.1:8765).
 
 ## Other computer
 
-The node and the reader stay on this computer. Another computer on the same home network can open the skyline in a browser.
+The node and the reader stay on the computer that is watching the node. Another computer on the same home network can open the skyline in a browser.
 
-1. Start the watcher on this computer.
-2. Open tray **Settings** and find **Other computer**. That shows the address and password.
+1. Start the watcher on the node computer.
+2. Open tray **Settings** and find **Share with another computer**. That shows the address and password.
 3. On the other computer, open that address and enter the password.
 
-This computer does not need a password. The other computer does. The node token stays on this computer. Do not open this page to the internet.
+The node computer does not need a password. The other computer does. The node token stays on the node computer. Do not open this page to the internet.
+
+The Windows app can do that sign-in for you when **Linux computer** is selected. The Linux app can do the same when **Other computer** is selected. Both apps live in this one project.
 
 ## InfoPanel sharing
 
 If InfoPanel is open, install plugin **1.9.21** so the visualizer can reuse the status InfoPanel already fetched. Until that plugin is installed, the visualizer will not copy InfoPanel's 2-second node polls.
 
-The plugin source is in `plugin/`. The plugin zip is `InfoPanel.Algorand.Linux.zip` in this folder.
+The Linux plugin source is in `plugin/`. The Linux plugin zip is `InfoPanel.Algorand.Linux.zip` in this folder.

@@ -23,15 +23,19 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from paths import find_node_dir, infopanel_plugin_dir, node_port, state_dir
+
 ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "web"
-DATA_DIR = Path("/usr/share/func/algorand")
+STATE_DIR = state_dir()
+DATA_DIR = find_node_dir()
 LOG_PATH = DATA_DIR / "node.log"
-SNAPSHOT_PATH = Path.home() / ".local/share/node-visualizer/infopanel-snapshot.json"
-SETTINGS_PATH = Path.home() / ".local/share/node-visualizer/settings.json"
-REMOTE_PASSWORD_PATH = Path.home() / ".local/share/node-visualizer/remote-password"
-HISTORY_PATH = Path.home() / ".local/share/InfoPanel/plugins/algorand-node.history.bin"
-PRICES_PATH = Path.home() / ".local/share/InfoPanel/plugins/algorand-node.prices.bin"
+NODE_PORT = node_port(DATA_DIR)
+SNAPSHOT_PATH = STATE_DIR / "infopanel-snapshot.json"
+SETTINGS_PATH = STATE_DIR / "settings.json"
+REMOTE_PASSWORD_PATH = STATE_DIR / "remote-password"
+HISTORY_PATH = infopanel_plugin_dir() / "algorand-node.history.bin"
+PRICES_PATH = infopanel_plugin_dir() / "algorand-node.prices.bin"
 PRICE_MAGIC = 1347568433
 PRICE_SCALE = 100_000_000
 PRICE_MAX_AGE_MIN = 180
@@ -182,6 +186,18 @@ def write_settings(data: dict[str, Any]) -> None:
 
 
 def lower_priority() -> None:
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            below_normal = 0x00004000
+            ctypes.windll.kernel32.SetPriorityClass(
+                ctypes.windll.kernel32.GetCurrentProcess(),
+                below_normal,
+            )
+        except Exception:
+            pass
+        return
     try:
         os.nice(10)
     except Exception:
@@ -203,16 +219,30 @@ def infopanel_running() -> bool:
         return _panel_running
     running = False
     try:
-        for name in os.listdir("/proc"):
-            if not name.isdigit():
-                continue
-            try:
-                comm = Path("/proc", name, "comm").read_text(encoding="utf-8").strip()
-            except Exception:
-                continue
-            if comm == "infopanel":
-                running = True
-                break
+        if os.name == "nt":
+            import subprocess
+
+            listed = subprocess.check_output(
+                ["tasklist", "/FO", "CSV", "/NH"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            running = any(
+                line.split(",", 1)[0].strip('"').lower() in {"infopanel.exe", "infopanel"}
+                for line in listed.splitlines()
+            )
+        else:
+            for name in os.listdir("/proc"):
+                if not name.isdigit():
+                    continue
+                try:
+                    comm = Path("/proc", name, "comm").read_text(encoding="utf-8").strip()
+                except Exception:
+                    continue
+                if comm == "infopanel":
+                    running = True
+                    break
     except Exception:
         running = False
     _panel_checked = now
@@ -237,7 +267,7 @@ def node_get(path: str, timeout: float = 3.0) -> tuple[int | None, bytes]:
     if not token:
         return None, b""
     req = urllib.request.Request(
-        "http://127.0.0.1:8081" + path,
+        f"http://127.0.0.1:{NODE_PORT}" + path,
         headers={"X-Algo-API-Token": token, "User-Agent": USER_AGENT},
     )
     try:
@@ -634,14 +664,18 @@ class LogTail:
             set_status(safety="warn", safetyNote="node.log is not readable yet.")
             time.sleep(1.0)
             return
+        file_id = st.st_ino if os.name != "nt" or st.st_ino else (st.st_ctime, st.st_size if st.st_size >= self.pos else 0)
         if self.inode is None:
-            self.inode = st.st_ino
+            self.inode = file_id
             self.pos = st.st_size
             return
-        if st.st_ino != self.inode or st.st_size < self.pos:
+        rotated = st.st_size < self.pos
+        if os.name != "nt":
+            rotated = rotated or st.st_ino != self.inode
+        if rotated:
             publish({"kind": "rotate", "msg": "node.log rotated"})
             set_status(banner="Log rotated. The sky continues from the new file.")
-            self.inode = st.st_ino
+            self.inode = file_id
             self.pos = 0
             self.carry = b""
         if st.st_size == self.pos:
@@ -859,7 +893,10 @@ def remote_password() -> str:
             return saved
     password = secrets.token_urlsafe(9)
     REMOTE_PASSWORD_PATH.write_text(password + "\n", encoding="utf-8")
-    REMOTE_PASSWORD_PATH.chmod(0o600)
+    try:
+        REMOTE_PASSWORD_PATH.chmod(0o600)
+    except Exception:
+        pass
     return password
 
 
@@ -1134,6 +1171,7 @@ class Handler(SimpleHTTPRequestHandler):
 
 def main() -> None:
     lower_priority()
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
     tail = LogTail()
     worker = threading.Thread(target=status_loop, args=(tail,), daemon=True)
     worker.start()

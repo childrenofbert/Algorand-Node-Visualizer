@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Desktop tray control for Node Visualizer.
 
-Starts and stops only the local watcher. It does not touch the Algorand node.
+Watches a node on this computer, or shows and controls another computer.
+It does not change Algorand node settings.
 """
 
 from __future__ import annotations
@@ -11,6 +12,8 @@ import os
 import signal
 import socket
 import subprocess
+import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -23,6 +26,9 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("AyatanaAppIndicator3", "0.1")
 from gi.repository import AyatanaAppIndicator3, GLib, Gtk
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from remote_view import LinuxLink, load_connect, port_open as proxy_port_open, save_connect
+
 ROOT = Path(__file__).resolve().parents[1]
 RUN = ROOT / "run.sh"
 ICON = ROOT / "tray" / "icon.png"
@@ -34,6 +40,9 @@ WALLPAPER = ROOT / "tray" / "wallpaper.py"
 WALLPAPER_PID = STATE / "wallpaper.pid"
 WALLPAPER_FLAG = STATE / "wallpaper.on"
 WALLPAPER_LOG = STATE / "wallpaper.log"
+MODE_FILE = STATE / "linux-mode.json"
+CONNECT_FILE = STATE / "other-connect.json"
+AUTOSTART_FILE = Path.home() / ".config/autostart/node-visualizer.desktop"
 HOST = "127.0.0.1"
 PORT = 8765
 PAGE = f"http://{HOST}:{PORT}"
@@ -45,6 +54,7 @@ PARTICLE_CHOICES = (("few", "Few"), ("normal", "Normal"), ("many", "Many"))
 REFLECTION_CHOICES = (("off", "Off"), ("soft", "Soft"), ("full", "Full"))
 SCHEME_MODES = (("manual", "One scheme"), ("clock", "Time of day"))
 SCHEMES = (("twilight", "Twilight"), ("dawn", "Dawn"), ("daylight", "Daylight"), ("dusk", "Dusk"))
+LINK = LinuxLink()
 DEFAULT_SCHEME_TIMES = {
     "dawn": {"start": "06:00", "end": "09:00"},
     "daylight": {"start": "09:00", "end": "17:00"},
@@ -132,7 +142,92 @@ def stop_watcher() -> str | None:
     return None
 
 
+def read_mode() -> str:
+    try:
+        data = json.loads(MODE_FILE.read_text(encoding="utf-8"))
+        mode = data.get("mode")
+        if mode in {"local", "other"}:
+            return mode
+    except Exception:
+        pass
+    return "local"
+
+
+def write_mode(mode: str) -> None:
+    STATE.mkdir(parents=True, exist_ok=True)
+    MODE_FILE.write_text(json.dumps({"mode": mode}), encoding="utf-8")
+
+
+def current_page() -> str:
+    if read_mode() == "other":
+        return LINK.page
+    return PAGE
+
+
+def ensure_other() -> str | None:
+    saved = load_connect(CONNECT_FILE)
+    try:
+        LINK.configure(saved["address"], saved["password"])
+    except ValueError as exc:
+        return str(exc)
+    return LINK.start()
+
+
+def ensure_source() -> str | None:
+    if read_mode() == "other":
+        stop_watcher()
+        return ensure_other()
+    LINK.stop()
+    return start_watcher()
+
+
+def source_running() -> bool:
+    if read_mode() == "other":
+        return LINK.connected() or proxy_port_open(8766)
+    return running()
+
+
+def wait_for_source(seconds: float = 120.0) -> str | None:
+    deadline = time.time() + seconds
+    last = "The other computer is not answering."
+    while time.time() < deadline:
+        last = ensure_source()
+        if not last:
+            return None
+        time.sleep(3)
+    return last
+
+
+def autostart_enabled() -> bool:
+    return AUTOSTART_FILE.exists()
+
+
+def set_autostart(enabled: bool) -> str | None:
+    if not enabled:
+        AUTOSTART_FILE.unlink(missing_ok=True)
+        return None
+    AUTOSTART_FILE.parent.mkdir(parents=True, exist_ok=True)
+    script = ROOT / "tray" / "tray.py"
+    AUTOSTART_FILE.write_text(
+        "\n".join(
+            [
+                "[Desktop Entry]",
+                "Type=Application",
+                "Name=Node Visualizer",
+                f'Exec=python3 "{script}" --autostart',
+                f"Path={ROOT}",
+                "X-GNOME-Autostart-enabled=true",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    return None
+
+
 def fetch_settings() -> dict:
+    if read_mode() == "other":
+        return LINK.fetch_settings()
     try:
         with urllib.request.urlopen(SETTINGS_URL, timeout=1.5) as response:
             data = json.loads(response.read().decode("utf-8"))
@@ -142,6 +237,8 @@ def fetch_settings() -> dict:
 
 
 def save_settings(payload: dict) -> dict | None:
+    if read_mode() == "other":
+        return LINK.save_settings(payload)
     body = json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(
         SETTINGS_URL,
@@ -207,6 +304,11 @@ class Tray:
         GLib.timeout_add_seconds(2, self.refresh)
 
     def refresh(self) -> bool:
+        if read_mode() == "other":
+            self.status_item.set_label(LINK.status_text())
+            self.start_item.set_sensitive(not LINK.connected())
+            self.stop_item.set_sensitive(LINK.connected() or proxy_port_open(8766))
+            return True
         on = running()
         self.status_item.set_label("Running" if on else "Stopped")
         self.start_item.set_sensitive(not on)
@@ -214,44 +316,48 @@ class Tray:
         return True
 
     def on_start(self, _item: Gtk.MenuItem) -> None:
-        error = start_watcher()
+        error = ensure_source()
         self.refresh()
         if error:
             notify("Could not start", error)
         else:
-            notify("Node Visualizer", "Watcher started.")
+            notify("Node Visualizer", "Ready.")
 
     def on_stop(self, _item: Gtk.MenuItem) -> None:
-        error = stop_watcher()
-        self.refresh()
-        if error:
-            notify("Could not stop", error)
+        stop_wallpaper()
+        if read_mode() == "other":
+            LINK.stop()
+            notify("Node Visualizer", "Disconnected from the other computer.")
         else:
-            notify("Node Visualizer", "Watcher stopped.")
+            error = stop_watcher()
+            if error:
+                notify("Could not stop", error)
+            else:
+                notify("Node Visualizer", "Watcher stopped.")
+        self.refresh()
 
     def on_settings(self, _item: Gtk.MenuItem) -> None:
-        if not running():
-            error = start_watcher()
-            self.refresh()
-            if error:
-                notify("Could not start", error)
-                return
+        error = ensure_source()
+        self.refresh()
+        if error and read_mode() == "local":
+            notify("Could not start", error)
+            return
         if self.settings_window is not None:
             self.settings_window.present()
             return
         self.settings_window = SettingsWindow(self)
 
     def on_open(self, _item: Gtk.MenuItem) -> None:
-        if not running():
-            error = start_watcher()
-            self.refresh()
-            if error:
-                notify("Could not start", error)
-                return
-        webbrowser.open(PAGE)
+        error = ensure_source()
+        self.refresh()
+        if error:
+            notify("Could not open", error)
+            return
+        webbrowser.open(current_page())
 
     def on_quit(self, _item: Gtk.MenuItem) -> None:
         stop_wallpaper()
+        LINK.stop()
         Gtk.main_quit()
 
 
@@ -286,6 +392,38 @@ class SettingsWindow(Gtk.Window):
             label.set_line_wrap(True)
             box.pack_start(label, False, False, 0)
 
+        box.pack_start(self.heading("Where the skyline comes from"), False, False, 0)
+        mode_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.local_mode = Gtk.RadioButton.new_with_label_from_widget(None, "This computer")
+        self.other_mode = Gtk.RadioButton.new_with_label_from_widget(self.local_mode, "Other computer")
+        if read_mode() == "other":
+            self.other_mode.set_active(True)
+        else:
+            self.local_mode.set_active(True)
+        self.local_mode.connect("toggled", self.on_mode)
+        mode_row.pack_start(self.local_mode, False, False, 0)
+        mode_row.pack_start(self.other_mode, False, False, 0)
+        box.pack_start(mode_row, False, False, 0)
+
+        self.other_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        saved = load_connect(CONNECT_FILE)
+        self.other_box.pack_start(Gtk.Label(label="Other computer address", xalign=0), False, False, 0)
+        self.address = Gtk.Entry()
+        self.address.set_text(saved["address"])
+        self.other_box.pack_start(self.address, False, False, 0)
+        self.other_box.pack_start(Gtk.Label(label="Password from the other computer", xalign=0), False, False, 0)
+        self.password = Gtk.Entry()
+        self.password.set_visibility(False)
+        self.password.set_text(saved["password"])
+        self.other_box.pack_start(self.password, False, False, 0)
+        connect = Gtk.Button(label="Connect")
+        connect.connect("clicked", self.on_connect)
+        self.other_box.pack_start(connect, False, False, 0)
+        self.other_status = Gtk.Label(label=LINK.status_text(), xalign=0)
+        self.other_status.set_line_wrap(True)
+        self.other_box.pack_start(self.other_status, False, False, 0)
+        box.pack_start(self.other_box, False, False, 0)
+
         box.pack_start(self.heading("Desktop background"), False, False, 0)
         background_note = Gtk.Label(
             label="Put the live skyline behind your windows and desktop icons. Your normal windows stay usable.",
@@ -296,12 +434,23 @@ class SettingsWindow(Gtk.Window):
         self.background_button = Gtk.Button(label="Use as desktop background")
         self.background_button.connect("clicked", self.on_background)
         box.pack_start(self.background_button, False, False, 0)
+        self.autostart = Gtk.CheckButton(label="Start when this computer starts")
+        self.autostart.set_active(autostart_enabled())
+        self.autostart.connect("toggled", self.on_autostart)
+        box.pack_start(self.autostart, False, False, 0)
+        autostart_note = Gtk.Label(
+            label="After you log in, start the skyline again. If Other computer is selected, reconnect and put that skyline back on the desktop.",
+            xalign=0,
+        )
+        autostart_note.set_line_wrap(True)
+        box.pack_start(autostart_note, False, False, 0)
 
-        box.pack_start(self.heading("Other computer"), False, False, 0)
-        remote_note = Gtk.Label(label=remote_help_text(), xalign=0)
-        remote_note.set_line_wrap(True)
-        remote_note.set_selectable(True)
-        box.pack_start(remote_note, False, False, 0)
+        self.share_heading = self.heading("Share with another computer")
+        box.pack_start(self.share_heading, False, False, 0)
+        self.remote_note = Gtk.Label(label=remote_help_text(), xalign=0)
+        self.remote_note.set_line_wrap(True)
+        self.remote_note.set_selectable(True)
+        box.pack_start(self.remote_note, False, False, 0)
 
         box.pack_start(self.heading("Style"), False, False, 0)
         self.style_buttons = self.choice_row(box, STYLES, self.on_style)
@@ -424,6 +573,19 @@ class SettingsWindow(Gtk.Window):
         self.background_button.set_label(
             "Stop desktop background" if wallpaper_running() else "Use as desktop background"
         )
+        self.autostart.handler_block_by_func(self.on_autostart)
+        self.autostart.set_active(autostart_enabled())
+        self.autostart.handler_unblock_by_func(self.on_autostart)
+        self.other_status.set_text(LINK.status_text())
+        self.remote_note.set_text(remote_help_text())
+        if read_mode() == "other":
+            self.other_box.show_all()
+            self.share_heading.hide()
+            self.remote_note.hide()
+        else:
+            self.other_box.hide()
+            self.share_heading.show()
+            self.remote_note.show()
         for value, button in self.scheme_mode_buttons.items():
             button.handler_block_by_func(self.on_scheme_mode)
             button.set_active(value == scheme_mode)
@@ -449,7 +611,7 @@ class SettingsWindow(Gtk.Window):
             button.set_active(True)
             return
         if save_settings({"style": value}) is None:
-            notify("Could not save", "Start the watcher, then try Settings again.")
+            notify("Could not save", "Start or connect, then try Settings again.")
             return
         self.refresh_choices()
 
@@ -458,7 +620,7 @@ class SettingsWindow(Gtk.Window):
             button.set_active(True)
             return
         if save_settings({"view": value}) is None:
-            notify("Could not save", "Start the watcher, then try Settings again.")
+            notify("Could not save", "Start or connect, then try Settings again.")
             return
         self.refresh_choices()
 
@@ -467,7 +629,7 @@ class SettingsWindow(Gtk.Window):
             button.set_active(True)
             return
         if save_settings({"fps": value}) is None:
-            notify("Could not save", "Start the watcher, then try Settings again.")
+            notify("Could not save", "Start or connect, then try Settings again.")
             return
         self.refresh_choices()
 
@@ -476,7 +638,7 @@ class SettingsWindow(Gtk.Window):
             button.set_active(True)
             return
         if save_settings({"particles": value}) is None:
-            notify("Could not save", "Start the watcher, then try Settings again.")
+            notify("Could not save", "Start or connect, then try Settings again.")
             return
         self.refresh_choices()
 
@@ -485,7 +647,7 @@ class SettingsWindow(Gtk.Window):
             button.set_active(True)
             return
         if save_settings({"schemeMode": value}) is None:
-            notify("Could not save", "Start the watcher, then try Settings again.")
+            notify("Could not save", "Start or connect, then try Settings again.")
             return
         self.refresh_choices()
 
@@ -494,7 +656,7 @@ class SettingsWindow(Gtk.Window):
             button.set_active(True)
             return
         if save_settings({"scheme": value, "schemeMode": "manual"}) is None:
-            notify("Could not save", "Start the watcher, then try Settings again.")
+            notify("Could not save", "Start or connect, then try Settings again.")
             return
         self.refresh_choices()
 
@@ -525,7 +687,7 @@ class SettingsWindow(Gtk.Window):
                 return
             times[value] = {"start": start_text, "end": end_text}
         if save_settings({"schemeTimes": times}) is None:
-            notify("Could not save", "Start the watcher, then try Settings again.")
+            notify("Could not save", "Start or connect, then try Settings again.")
             return
         self.scheme_time_note.set_text("Each scheme needs a start and end, like 06:00. A range can cross midnight.")
         self.refresh_choices()
@@ -535,8 +697,50 @@ class SettingsWindow(Gtk.Window):
             button.set_active(True)
             return
         if save_settings({"reflections": value}) is None:
-            notify("Could not save", "Start the watcher, then try Settings again.")
+            notify("Could not save", "Start or connect, then try Settings again.")
             return
+        self.refresh_choices()
+
+    def on_mode(self, _button: Gtk.RadioButton) -> None:
+        write_mode("other" if self.other_mode.get_active() else "local")
+        stop_wallpaper()
+        error = ensure_source()
+        if error:
+            notify("Could not switch", error)
+        self.refresh_choices()
+        self.tray.refresh()
+
+    def on_connect(self, _button: Gtk.Button) -> None:
+        save_connect(CONNECT_FILE, self.address.get_text().strip(), self.password.get_text())
+        write_mode("other")
+        self.local_mode.handler_block_by_func(self.on_mode)
+        self.other_mode.set_active(True)
+        self.local_mode.handler_unblock_by_func(self.on_mode)
+        stop_wallpaper()
+        error = ensure_source()
+        if error:
+            notify("Could not connect", error)
+        else:
+            notify("Node Visualizer", "Connected to the other computer.")
+            webbrowser.open(LINK.page)
+        self.refresh_choices()
+        self.tray.refresh()
+
+    def on_autostart(self, _button: Gtk.CheckButton) -> None:
+        enabled = self.autostart.get_active()
+        error = set_autostart(enabled)
+        if error:
+            self.autostart.set_active(autostart_enabled())
+            notify("Could not change startup", error)
+            return
+        if enabled:
+            STATE.mkdir(parents=True, exist_ok=True)
+            WALLPAPER_FLAG.write_text("on", encoding="utf-8")
+            if not wallpaper_running():
+                start_wallpaper()
+            notify("Node Visualizer", "This computer will start the skyline after you log in.")
+        else:
+            notify("Node Visualizer", "This computer will not start the skyline by itself.")
         self.refresh_choices()
 
     def on_background(self, _button: Gtk.Button) -> None:
@@ -583,16 +787,19 @@ def start_wallpaper() -> str | None:
     if wallpaper_running():
         WALLPAPER_FLAG.write_text("on", encoding="utf-8")
         return None
-    error = start_watcher()
+    error = ensure_source()
     if error:
         return error
     STATE.mkdir(parents=True, exist_ok=True)
     log = open(WALLPAPER_LOG, "ab")
+    env = os.environ.copy()
+    env["NV_WALLPAPER_URL"] = current_page() + "/?wallpaper=1"
     proc = subprocess.Popen(
         ["python3", str(WALLPAPER)],
         cwd=str(ROOT),
         stdout=log,
         stderr=log,
+        env=env,
         start_new_session=True,
     )
     WALLPAPER_PID.write_text(str(proc.pid), encoding="utf-8")
@@ -672,22 +879,34 @@ def already_running() -> bool:
     return False
 
 
-def open_app() -> None:
-    error = start_watcher()
-    if error:
-        notify("Could not start", error)
-        return
-    webbrowser.open(PAGE)
+def retry_wallpaper() -> None:
+    while True:
+        if not WALLPAPER_FLAG.exists():
+            return
+        if not ensure_source() and not start_wallpaper():
+            return
+        time.sleep(5)
 
 
 def main() -> None:
-    open_app()
+    autostart = "--autostart" in sys.argv
+    error = wait_for_source() if autostart else ensure_source()
     if already_running():
+        if not error and not autostart:
+            webbrowser.open(current_page())
         return
     try:
-        if WALLPAPER_FLAG.exists():
+        if error and not autostart:
+            notify("Could not start", error)
+        elif not autostart:
+            webbrowser.open(current_page())
+        if WALLPAPER_FLAG.exists() and not error:
             start_wallpaper()
-        Tray()
+        elif autostart and error:
+            threading.Thread(target=retry_wallpaper, daemon=True).start()
+        tray = Tray()
+        if error and not autostart and read_mode() == "other":
+            tray.on_settings(tray.settings_item)
         Gtk.main()
     finally:
         try:
@@ -695,6 +914,7 @@ def main() -> None:
                 LOCK_FILE.unlink(missing_ok=True)
         except Exception:
             pass
+        LINK.stop()
 
 
 if __name__ == "__main__":
