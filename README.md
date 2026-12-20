@@ -1,1 +1,1 @@
-# Local-Node-Visualizer
+# Algorand-Node-Visualizer
