@@ -1,0 +1,57 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <EnableDynamicLoading>true</EnableDynamicLoading>
+    <RootNamespace>InfoPanel.Algorand</RootNamespace>
+    <AssemblyName>InfoPanel.Algorand</AssemblyName>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="InfoPanel.Plugins">
+      <HintPath>..\..\AlgorandInfoPanel\InfoPanel.Algorand\contracts\linux\InfoPanel.Plugins.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="InfoPanel.Plugins.Graphics">
+      <HintPath>..\..\AlgorandInfoPanel\InfoPanel.Algorand\contracts\linux\InfoPanel.Plugins.Graphics.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <PackageReference Include="SkiaSharp" Version="3.119.2">
+      <ExcludeAssets>runtime</ExcludeAssets>
+    </PackageReference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Update="PluginInfo.ini">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+  </ItemGroup>
+
+  <Target Name="RemoveHostProvidedNativeAssets" AfterTargets="Build">
+    <RemoveDir Directories="$(OutputPath)runtimes" />
+  </Target>
+
+  <Target Name="WritePortableDepsFile" AfterTargets="Build">
+    <PropertyGroup>
+      <_PortableDeps>{
+  "runtimeTarget": { "name": ".NETCoreApp,Version=v8.0", "signature": "" },
+  "compilationOptions": {},
+  "targets": {
+    ".NETCoreApp,Version=v8.0": {
+      "InfoPanel.Algorand/1.0.0": {
+        "runtime": { "InfoPanel.Algorand.dll": {} }
+      }
+    }
+  },
+  "libraries": {
+    "InfoPanel.Algorand/1.0.0": { "type": "project", "serviceable": false, "sha512": "" }
+  }
+}</_PortableDeps>
+    </PropertyGroup>
+    <WriteLinesToFile File="$(OutputPath)InfoPanel.Algorand.deps.json" Lines="$(_PortableDeps)" Overwrite="true" WriteOnlyWhenDifferent="false" />
+  </Target>
+
+</Project>
