@@ -1188,7 +1188,7 @@ def remote_password() -> str:
 def lan_address() -> str:
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        sock.connect(("192.168.50.1", 80))
+        sock.connect(("1.1.1.1", 80))
         return sock.getsockname()[0]
     except OSError:
         return "127.0.0.1"

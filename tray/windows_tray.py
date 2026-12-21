@@ -359,7 +359,7 @@ def proxy_ready() -> bool:
 
 
 def ensure_linux() -> str | None:
-    saved = load_connect(CONNECT_FILE, "192.168.50.134")
+    saved = load_connect(CONNECT_FILE)
     try:
         LINK.configure(saved["address"], saved["password"])
     except ValueError as exc:
@@ -425,7 +425,7 @@ def save_settings(payload: dict) -> dict | None:
 def lan_address() -> str:
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        sock.connect(("192.168.50.1", 80))
+        sock.connect(("1.1.1.1", 80))
         return sock.getsockname()[0]
     except OSError:
         return "this computer"
@@ -550,7 +550,7 @@ class SettingsWindow:
 
         self.linux_box = ttk.Frame(self.body)
         self.linux_box.pack(fill="x", pady=6)
-        saved = load_connect(CONNECT_FILE, "192.168.50.134")
+        saved = load_connect(CONNECT_FILE)
         ttk.Label(self.linux_box, text="Local network PC address").pack(anchor="w")
         self.address = ttk.Entry(self.linux_box)
         self.address.insert(0, saved["address"])
