@@ -16,6 +16,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timedelta
 from http.cookies import SimpleCookie
 from urllib.parse import parse_qs
 from collections import deque
@@ -35,6 +36,7 @@ LOG_PATH = DATA_DIR / "node.log"
 NODE_PORT = node_port(DATA_DIR)
 SNAPSHOT_PATH = STATE_DIR / "infopanel-snapshot.json"
 SETTINGS_PATH = STATE_DIR / "settings.json"
+WINS_PATH = STATE_DIR / "wins.json"
 REMOTE_PASSWORD_PATH = STATE_DIR / "remote-password"
 HISTORY_PATH = infopanel_plugin_dir() / "algorand-node.history.bin"
 PRICES_PATH = infopanel_plugin_dir() / "algorand-node.prices.bin"
@@ -48,6 +50,8 @@ PARTICLE_CHOICES = {"few", "normal", "many"}
 REFLECTION_CHOICES = {"off", "soft", "full"}
 SCHEMES = {"twilight", "dawn", "daylight", "dusk"}
 SCHEME_MODES = {"manual", "clock"}
+DUCK_WINDOWS = {"off", "24h", "7d", "month"}
+WIN_KEEP_SEC = 40 * 24 * 3600
 DEFAULT_SCHEME_TIMES = {
     "dawn": {"start": "06:00", "end": "09:00"},
     "daylight": {"start": "09:00", "end": "17:00"},
@@ -75,6 +79,8 @@ LOCAL_FEED = LocalNodeFeed()
 
 state_lock = threading.Lock()
 settings_lock = threading.Lock()
+wins_lock = threading.Lock()
+wins_cache: list[dict[str, Any]] | None = None
 clients: list[Any] = []
 events: deque[dict[str, Any]] = deque(maxlen=400)
 status: dict[str, Any] = {
@@ -119,6 +125,8 @@ def default_settings() -> dict[str, Any]:
         "dataSource": "local",
         "publicAddresses": "",
         "nodeDir": "",
+        "duckWindow": "24h",
+        "duckReset": "00:00",
     }
 
 
@@ -200,6 +208,12 @@ def read_settings() -> dict[str, Any]:
     node_dir = raw.get("nodeDir")
     if isinstance(node_dir, str):
         data["nodeDir"] = node_dir.strip()
+    window = raw.get("duckWindow")
+    if window in DUCK_WINDOWS:
+        data["duckWindow"] = window
+    reset = clean_clock(raw.get("duckReset"))
+    if reset:
+        data["duckReset"] = reset
     return data
 
 
@@ -208,6 +222,201 @@ def write_settings(data: dict[str, Any]) -> None:
     tmp = SETTINGS_PATH.with_suffix(".tmp")
     tmp.write_text(json.dumps(data), encoding="utf-8")
     tmp.replace(SETTINGS_PATH)
+
+
+def _load_wins() -> list[dict[str, Any]]:
+    global wins_cache
+    if wins_cache is not None:
+        return wins_cache
+    try:
+        raw = json.loads(WINS_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        wins_cache = []
+        return wins_cache
+    items = raw.get("wins") if isinstance(raw, dict) else raw
+    cleaned: list[dict[str, Any]] = []
+    if isinstance(items, list):
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            try:
+                rnd = int(item.get("round") or 0)
+                at = float(item.get("at") or 0)
+            except (TypeError, ValueError):
+                continue
+            source = item.get("source")
+            if rnd <= 0 or at <= 0 or source not in {"local", "public"}:
+                continue
+            cleaned.append(
+                {
+                    "round": rnd,
+                    "at": at,
+                    "source": source,
+                    "sender": str(item.get("sender") or ""),
+                }
+            )
+    wins_cache = cleaned
+    return wins_cache
+
+
+def _save_wins(wins: list[dict[str, Any]]) -> None:
+    WINS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = WINS_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"wins": wins}), encoding="utf-8")
+    tmp.replace(WINS_PATH)
+
+
+def record_win(round_number: int, at: float, source: str, sender: str = "") -> None:
+    if round_number <= 0 or source not in {"local", "public"}:
+        return
+    now = time.time()
+    if at <= 0 or at > now + 120:
+        at = now
+    with wins_lock:
+        wins = _load_wins()
+        for item in wins:
+            if item["round"] == round_number and item["source"] == source:
+                if at < item["at"]:
+                    item["at"] = at
+                    if sender:
+                        item["sender"] = sender
+                    _save_wins(wins)
+                return
+        wins.append({"round": round_number, "at": at, "source": source, "sender": sender})
+        cutoff = now - WIN_KEEP_SEC
+        wins[:] = [item for item in wins if item["at"] >= cutoff]
+        wins.sort(key=lambda item: (item["at"], item["round"]))
+        _save_wins(wins)
+
+
+def duck_period(now: float, window: str, reset_hm: str) -> tuple[float, float]:
+    hour, minute = (int(part) for part in reset_hm.split(":"))
+    local = datetime.fromtimestamp(now)
+    reset_today = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    daily_start = reset_today if local >= reset_today else reset_today - timedelta(days=1)
+    if window == "7d":
+        start = daily_start - timedelta(days=daily_start.weekday())
+        end = start + timedelta(days=7)
+    elif window == "month":
+        start = local.replace(day=1, hour=hour, minute=minute, second=0, microsecond=0)
+        if local < start:
+            previous = start - timedelta(days=1)
+            start = previous.replace(day=1, hour=hour, minute=minute, second=0, microsecond=0)
+        if start.month == 12:
+            end = start.replace(year=start.year + 1, month=1)
+        else:
+            end = start.replace(month=start.month + 1)
+    else:
+        start = daily_start
+        end = start + timedelta(days=1)
+    return start.timestamp(), end.timestamp()
+
+
+def duck_snapshot() -> dict[str, Any]:
+    settings = read_settings()
+    window = settings.get("duckWindow") if settings.get("duckWindow") in DUCK_WINDOWS else "24h"
+    reset = clean_clock(settings.get("duckReset")) or "00:00"
+    if window == "off":
+        return {
+            "window": "off",
+            "reset": reset,
+            "periodStart": 0,
+            "periodEnd": 0,
+            "count": 0,
+            "ducks": [],
+        }
+    now = time.time()
+    start, end = duck_period(now, str(window), reset)
+    source = "public" if settings.get("dataSource") == "public" else "local"
+    watched: set[str] | None = None
+    if source == "public":
+        parsed, error = parse_addresses(str(settings.get("publicAddresses") or ""))
+        watched = set(parsed) if parsed and not error else set()
+    with wins_lock:
+        wins = list(_load_wins())
+    chosen = []
+    for item in wins:
+        if item["source"] != source:
+            continue
+        if item["at"] < start or item["at"] >= end:
+            continue
+        if watched is not None and item.get("sender") not in watched:
+            continue
+        chosen.append(item)
+    chosen.sort(key=lambda item: (item["at"], item["round"]))
+    ducks = []
+    for index, item in enumerate(chosen, start=1):
+        ducks.append(
+            {
+                "round": item["round"],
+                "at": item["at"],
+                "index": index,
+                "mallard": index % 5 == 0,
+            }
+        )
+    return {
+        "window": window,
+        "reset": reset,
+        "periodStart": start,
+        "periodEnd": end,
+        "count": len(ducks),
+        "ducks": ducks,
+    }
+
+
+def _log_time(obj: dict[str, Any]) -> float:
+    raw = obj.get("time")
+    if isinstance(raw, str):
+        try:
+            return datetime.fromisoformat(raw).timestamp()
+        except ValueError:
+            return time.time()
+    return time.time()
+
+
+def backfill_local_wins() -> None:
+    """Read wins still in the current node log. Does not query or lock the node."""
+    addresses: set[str] = set()
+    for _ in range(40):
+        addresses.update(LOCAL_FEED.addresses)
+        snap = read_snapshot()
+        if snap:
+            for key in snap.get("keys") or []:
+                address = str(key.get("address") or "")
+                if len(address) == 58:
+                    addresses.add(address)
+        if addresses:
+            break
+        time.sleep(0.5)
+    if not addresses or not LOG_PATH.exists():
+        return
+    try:
+        with LOG_PATH.open("rb") as handle:
+            carry = b""
+            while True:
+                chunk = handle.read(256 * 1024)
+                if not chunk:
+                    break
+                data = carry + chunk
+                parts = data.split(b"\n")
+                carry = parts[-1]
+                for raw in parts[:-1]:
+                    if b"committed round" not in raw and b"finished round" not in raw and b"RoundConcluded" not in raw:
+                        continue
+                    try:
+                        obj = json.loads(raw)
+                    except Exception:
+                        continue
+                    event = classify(obj)
+                    if not event or event.get("kind") != "commit":
+                        continue
+                    sender = str(event.get("sender") or "")
+                    rnd = int(event.get("round") or 0)
+                    if sender and sender in addresses and rnd:
+                        record_win(rnd, _log_time(obj), "local", sender)
+                time.sleep(0.04)
+    except Exception:
+        return
 
 
 def lower_priority() -> None:
@@ -777,6 +986,7 @@ class LogTail:
                 sender = str(event.get("sender") or "")
                 if sender and sender in self.our_addresses:
                     note_created(rnd)
+                    record_win(rnd, time.time(), "local", sender)
                     publish({"kind": "won-block", "round": rnd, "sender": sender})
                     announce_win_banner(rnd)
                 self.proposed_rounds.discard(rnd)
@@ -858,6 +1068,7 @@ def status_loop(tail: LogTail) -> None:
                     "note_created": note_created,
                     "note_heartbeat": note_heartbeat,
                     "announce_win": announce_win_banner,
+                    "record_win": lambda round_number, sender: record_win(round_number, time.time(), "public", str(sender or "")),
                     "no_block": no_block_probability,
                     "created": last_created_round,
                     "round": lambda: int(status.get("round") or 0),
@@ -1025,6 +1236,12 @@ class Handler(SimpleHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         return
 
+    def end_headers(self) -> None:
+        path = self.path.split("?", 1)[0]
+        if path in {"/", "/index.html"} or path.endswith(".js") or path.endswith(".html"):
+            self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
     def client_is_local(self) -> bool:
         host = self.client_address[0]
         return host in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
@@ -1183,6 +1400,15 @@ class Handler(SimpleHTTPRequestHandler):
                     data["nodeDir"] = ""
             if "schemeTimes" in incoming:
                 data["schemeTimes"] = clean_scheme_times(incoming.get("schemeTimes"))
+            window = incoming.get("duckWindow")
+            if window in DUCK_WINDOWS:
+                data["duckWindow"] = window
+            if "duckReset" in incoming:
+                reset = clean_clock(incoming.get("duckReset"))
+                if not reset:
+                    self.send_error(400, "Use a reset time like 06:00.")
+                    return
+                data["duckReset"] = reset
             if incoming.get("test") is True:
                 data["test"] = int(data.get("test") or 0) + 1
                 with state_lock:
@@ -1216,6 +1442,7 @@ class Handler(SimpleHTTPRequestHandler):
             data["nodeDirFound"] = str(DATA_DIR)
             data["nodeDirOk"] = looks_like_data(DATA_DIR)
             data["nodeDirSavedOk"] = resolve_node_dir(str(data.get("nodeDir") or "")) is not None
+            data["ducks"] = duck_snapshot()
             body = json.dumps(data).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -1277,6 +1504,7 @@ def main() -> None:
     tail = LogTail()
     worker = threading.Thread(target=status_loop, args=(tail,), daemon=True)
     worker.start()
+    threading.Thread(target=backfill_local_wins, daemon=True).start()
     remote_password()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     print(f"Node Visualizer on http://127.0.0.1:{PORT}", flush=True)

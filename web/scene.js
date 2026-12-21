@@ -28,6 +28,9 @@
   let boatX = 0;
   let boatReady = false;
   let boatSink = 0;
+  const ducks = [];
+  let duckPeriodStart = null;
+  let duckWanted = new Map();
   let heart = null;
   let winPlane = null;
   let pendingBanner = null;
@@ -691,6 +694,7 @@
       seenHeartbeatTest = heartbeatTest;
       launchHeart();
     }
+    applyDucks(data.ducks);
   }
 
   function pollSettings() {
@@ -1162,7 +1166,8 @@
   }
 
   function drawVoxelBoat(boat) {
-    const a = Math.max(7, (isoA || 28) * 0.22) * boat.scale;
+    const size = 1.5;
+    const a = Math.max(7, (isoA || 28) * 0.22) * boat.scale * size;
     const ox = boat.x - 2.7 * a;
     const oy = boat.y + a * 0.2;
     ctx.save();
@@ -1173,7 +1178,7 @@
       ctx.save();
       ctx.globalAlpha = boat.alpha * (reflectionLevel === "soft" ? 0.32 : 0.5);
       const wobble = reflectionLevel === "full" ? Math.sin(boat.t * 1.7) * 1.4 : 0;
-      ctx.translate(wobble, a * 0.7);
+      ctx.translate(wobble, Math.max(1, a * 0.06));
       drawVoxelBoatShape(a, true);
       ctx.restore();
     }
@@ -1185,8 +1190,8 @@
       ctx.globalAlpha = 0.4 * boat.sink;
       ctx.fillStyle = look().boatSplash;
       for (let i = 0; i < 5; i += 1) {
-        const s = 3 + (i % 2);
-        ctx.fillRect(boat.x - 14 + i * 7, boat.water + 10 + ((boat.t * 18 + i * 7) % 14), s, s);
+        const s = (3 + (i % 2)) * size;
+        ctx.fillRect(boat.x - 14 * size + i * 7 * size, boat.water + 10 * size + ((boat.t * 18 + i * 7) % 14), s, s);
       }
       ctx.restore();
     }
@@ -1847,7 +1852,440 @@
     else drawDefaultWinPlane(pose);
   }
 
+  function applyDucks(payload) {
+    if (!payload || typeof payload !== "object") return;
+    const period = Number(payload.periodStart) || 0;
+    const list = Array.isArray(payload.ducks) ? payload.ducks : [];
+    const next = new Map();
+    for (const item of list) {
+      const round = Number(item.round) || 0;
+      if (!round) continue;
+      next.set(round, {
+        round,
+        index: Number(item.index) || next.size + 1,
+        mallard: Boolean(item.mallard),
+      });
+    }
+    const reset = duckPeriodStart !== null && period && period !== duckPeriodStart;
+    duckPeriodStart = period || duckPeriodStart;
+    duckWanted = next;
+    for (const duck of ducks) {
+      const want = next.get(duck.round);
+      if (!want || reset) duck.leaving = true;
+      else {
+        duck.leaving = false;
+        duck.index = want.index;
+        duck.mallard = want.mallard;
+      }
+    }
+    const present = new Set(ducks.map((duck) => duck.round));
+    let delay = 0;
+    for (const want of next.values()) {
+      if (present.has(want.round)) continue;
+      ducks.push(makeDuck(want, delay));
+      delay += 0.7;
+    }
+  }
+
+  function makeDuck(want, delay) {
+    const band = waterBand();
+    const lane = (want.index - 1) % 4;
+    return {
+      round: want.round,
+      index: want.index,
+      mallard: want.mallard,
+      x: innerWidth + 40 + delay * 36,
+      y: band.top + band.depth * (0.38 + lane * 0.12),
+      vx: -18,
+      vy: 0,
+      face: -1,
+      nextFace: -1,
+      turn: 0,
+      wait: delay,
+      leaving: false,
+      phase: want.round % 17,
+    };
+  }
+
+  function duckScale() {
+    const w = innerWidth;
+    return layoutView() === "4:1" ? 0.72 : Math.max(0.85, Math.min(1.25, w / 1600));
+  }
+
+  function aimDuck(duck, want, dt) {
+    if (duck.turn > 0) {
+      duck.turn -= dt;
+      if (duck.turn <= 0) {
+        duck.turn = 0;
+        duck.face = duck.nextFace || duck.face;
+      }
+      return;
+    }
+    if (want !== duck.face) {
+      duck.nextFace = want;
+      duck.turn = 0.34;
+    }
+  }
+
+  function duckSwimBounds() {
+    const band = waterBand();
+    const margin = Math.max(18, 22 * duckScale());
+    return {
+      left: innerWidth * 0.46,
+      right: innerWidth - margin,
+      top: band.top + Math.max(10, band.depth * 0.12),
+      bottom: band.bottom - Math.max(14, band.depth * 0.08),
+    };
+  }
+
+  function pickDuckDest(duck, bounds) {
+    const spanX = Math.max(40, bounds.right - bounds.left);
+    const spanY = Math.max(16, bounds.bottom - bounds.top);
+    const roll = Math.random();
+    if (roll < 0.34) duck.destX = bounds.right - Math.random() * spanX * 0.12;
+    else if (roll < 0.58) duck.destX = bounds.left + Math.random() * spanX * 0.18;
+    else duck.destX = bounds.left + Math.random() * spanX;
+    duck.destY = bounds.top + Math.random() * spanY;
+    if (boatReady && Math.abs(duck.destX - boatX) < 90 * duckScale()) {
+      duck.destX = duck.destX < boatX
+        ? Math.max(bounds.left, boatX - 110 * duckScale())
+        : Math.min(bounds.right, boatX + 110 * duckScale());
+    }
+    duck.destUntil = duck.phase + 5 + Math.random() * 6;
+  }
+
+  function stepDucks(dt) {
+    const bounds = duckSwimBounds();
+    const boatY = boatWaterY();
+    for (let i = ducks.length - 1; i >= 0; i -= 1) {
+      const duck = ducks[i];
+      if (duck.wait > 0) {
+        duck.wait -= dt;
+        continue;
+      }
+      duck.phase += dt;
+      if (duck.leaving) {
+        aimDuck(duck, 1, dt);
+        duck.vx += (48 - duck.vx) * Math.min(1, dt * 1.4);
+        duck.x += duck.vx * dt;
+        duck.y += Math.sin(duck.phase * 1.3) * 6 * dt;
+        if (duck.x > innerWidth + 80) ducks.splice(i, 1);
+        continue;
+      }
+      if (duck.destX == null || duck.phase >= duck.destUntil || Math.hypot(duck.destX - duck.x, duck.destY - duck.y) < 18) {
+        pickDuckDest(duck, bounds);
+      }
+      let targetX = duck.destX;
+      let targetY = duck.destY;
+      const boatGap = 100 * duckScale();
+      if (boatReady && Math.hypot(duck.x - boatX, duck.y - boatY) < boatGap) {
+        targetX = duck.x < boatX ? Math.max(bounds.left, boatX - boatGap) : Math.min(bounds.right, boatX + boatGap);
+        targetY = duck.y < boatY ? Math.max(bounds.top, boatY - 36 * duckScale()) : Math.min(bounds.bottom, boatY + 36 * duckScale());
+      }
+      duck.vx += ((targetX - duck.x) * 0.42 - duck.vx) * Math.min(1, dt * 1.1);
+      duck.vy += ((targetY - duck.y) * 0.5 - duck.vy) * Math.min(1, dt * 1.1);
+      duck.vx = Math.max(-58, Math.min(58, duck.vx));
+      duck.vy = Math.max(-18, Math.min(18, duck.vy));
+      duck.x += duck.vx * dt;
+      duck.y += duck.vy * dt + Math.sin(duck.phase * 1.6) * 3 * dt;
+      if (duck.x < bounds.left) duck.x += (bounds.left - duck.x) * Math.min(1, dt * 2);
+      if (duck.x > bounds.right && duck.x < innerWidth) duck.x += (bounds.right - duck.x) * Math.min(1, dt * 2);
+      if (Math.abs(duck.vx) > 2) aimDuck(duck, duck.vx < 0 ? -1 : 1, dt);
+      else if (duck.turn > 0) aimDuck(duck, duck.nextFace, dt);
+    }
+    const gap = (style === "pixel" ? 46 : 40) * duckScale();
+    for (let i = 0; i < ducks.length; i += 1) {
+      const a = ducks[i];
+      if (a.wait > 0 || a.leaving) continue;
+      for (let j = i + 1; j < ducks.length; j += 1) {
+        const b = ducks[j];
+        if (b.wait > 0 || b.leaving) continue;
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const dist = Math.hypot(dx, dy) || 1;
+        if (dist >= gap) continue;
+        const push = (gap - dist) * 0.5;
+        a.x -= (dx / dist) * push;
+        b.x += (dx / dist) * push;
+        a.y -= (dy / dist) * push * 0.45;
+        b.y += (dy / dist) * push * 0.45;
+      }
+      if (boatReady && Math.hypot(a.x - boatX, a.y - boatY) < 64 * duckScale()) {
+        a.x += a.x < boatX ? -10 : 10;
+      }
+      a.x = Math.max(bounds.left, Math.min(bounds.right, a.x));
+      a.y = Math.max(bounds.top, Math.min(bounds.bottom, a.y));
+    }
+  }
+
+  function drawDucks(dt) {
+    stepDucks(dt);
+    const ordered = ducks.slice().sort((a, b) => a.y - b.y);
+    for (const duck of ordered) {
+      if (duck.wait > 0) continue;
+      if (style === "pixel") drawPixelDuck(duck);
+      else if (style === "voxel") drawVoxelDuck(duck);
+      else drawDefaultDuck(duck);
+    }
+  }
+
+  function drawDefaultDuck(duck) {
+    const scale = duckScale() * 0.5;
+    const mallard = duck.mallard;
+    const body = mallard ? "#e0a03a" : "#fffaf2";
+    const bodyDark = mallard ? "#c9842a" : "#f4efe4";
+    const head = mallard ? "#1f7a45" : "#fffaf2";
+    const bill = mallard ? "#e2b23a" : "#e08a32";
+    const tail = mallard ? "#b56d22" : "#e7dcc8";
+    const eye = mallard ? "#102018" : "#2a241c";
+    ctx.save();
+    ctx.translate(duck.x, duck.y);
+    const turning = duck.turn > 0;
+    ctx.scale((turning ? 1 : duck.face) * scale * 0.68, scale * 0.68);
+    const paintFront = (mirror) => {
+      ctx.fillStyle = mirror ? (mallard ? "#8a6230" : "#c5d0d6") : bodyDark;
+      ctx.beginPath();
+      ctx.ellipse(0, 8, 22, 11, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = mirror ? (mallard ? "#a67a38" : "#d5dee4") : body;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 18, 12, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = mirror ? (mallard ? "#1a5a38" : "#d5dee4") : head;
+      ctx.beginPath();
+      ctx.arc(0, -14, 11, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = mirror ? (mallard ? "#b89240" : "#c48448") : bill;
+      ctx.beginPath();
+      ctx.ellipse(0, -8, 6, 3.4, 0, 0, Math.PI * 2);
+      ctx.fill();
+      if (!mirror) {
+        ctx.fillStyle = eye;
+        ctx.beginPath();
+        ctx.arc(-4.5, -16, 1.5, 0, Math.PI * 2);
+        ctx.arc(4.5, -16, 1.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    };
+    const paint = (mirror) => {
+      ctx.fillStyle = mirror ? (mallard ? "#8a6230" : "#c5d0d6") : bodyDark;
+      ctx.beginPath();
+      ctx.ellipse(0, 8, 31, 10, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = mirror ? (mallard ? "#a67a38" : "#d5dee4") : body;
+      ctx.beginPath();
+      ctx.ellipse(-4, 0, 24, 11, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = mirror ? (mallard ? "#1a5a38" : "#d5dee4") : head;
+      ctx.beginPath();
+      ctx.arc(21, -12, 10, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = mirror ? (mallard ? "#b89240" : "#c48448") : bill;
+      ctx.beginPath();
+      ctx.ellipse(32, -9, 8, 3, 0, 0, Math.PI * 2);
+      ctx.fill();
+      if (!mirror) {
+        ctx.fillStyle = eye;
+        ctx.beginPath();
+        ctx.arc(24, -15, 1.4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.strokeStyle = mirror ? (mallard ? "#6e4e28" : "#b7c4cc") : tail;
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(-18, 1);
+      ctx.quadraticCurveTo(-32, -6, -20, 7);
+      ctx.stroke();
+    };
+    if (reflectionLevel !== "off") {
+      const water = 18;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(-40, water, 84, 52);
+      ctx.clip();
+      ctx.globalAlpha = reflectionLevel === "soft" ? 0.32 : 0.5;
+      const wobble = reflectionLevel === "full" ? Math.sin(duck.phase * 1.7) * 1.1 : 0;
+      ctx.translate(wobble, water);
+      ctx.scale(1, -0.72);
+      ctx.translate(0, -water);
+      if (turning) paintFront(true);
+      else paint(true);
+      ctx.restore();
+    }
+    if (turning) paintFront(false);
+    else paint(false);
+    ctx.restore();
+  }
+
+  const PIXEL_DUCK_WHITE = [
+    "......www..",
+    "......wewoo",
+    ".wwwwwww...",
+    "tWWWWWW....",
+    ".WWWWWWW...",
+  ];
+  const PIXEL_DUCK_MALLARD = [
+    "......ggg..",
+    "......gEgyy",
+    ".bbbbbbb...",
+    "nBBBBBB....",
+    ".BBBBBBB...",
+  ];
+  const PIXEL_DUCK_WHITE_FRONT = [
+    "...www...",
+    "..wewew..",
+    "...ooo...",
+    ".wwwwwww.",
+    "WWWWWWWWW",
+    ".WWWWWWW.",
+  ];
+  const PIXEL_DUCK_MALLARD_FRONT = [
+    "...ggg...",
+    "..gEgEg..",
+    "...yyy...",
+    ".bbbbbbb.",
+    "BBBBBBBBB",
+    ".BBBBBBB.",
+  ];
+  const PIXEL_DUCK_COLORS = {
+    w: "#fffaf2",
+    W: "#f4efe4",
+    o: "#e08a32",
+    t: "#e7dcc8",
+    g: "#1f7a45",
+    y: "#e2b23a",
+    b: "#e0a03a",
+    B: "#c9842a",
+    n: "#b56d22",
+    e: "#2a241c",
+    E: "#102018",
+  };
+  const PIXEL_DUCK_REFLECT = {
+    w: "#d5dee4",
+    W: "#c5d0d6",
+    o: "#c48448",
+    t: "#b7c4cc",
+    g: "#1a5a38",
+    y: "#b89240",
+    b: "#a67a38",
+    B: "#8a6230",
+    n: "#6e4e28",
+    e: "#2a241c",
+    E: "#102018",
+  };
+
+  function paintPixelDuck(ox, oy, rows, palette, flip) {
+    for (let row = 0; row < rows.length; row += 1) {
+      const src = flip ? rows.length - 1 - row : row;
+      const line = rows[src];
+      for (let col = 0; col < line.length; col += 1) {
+        const color = palette[line[col]];
+        if (!color) continue;
+        const x = duckFaceFlip(ox, col, line.length);
+        rect(x, oy + row, 1, 1, color);
+      }
+    }
+  }
+
+  let pixelDuckFace = 1;
+
+  function duckFaceFlip(ox, col, width) {
+    return pixelDuckFace < 0 ? ox + (width - 1 - col) : ox + col;
+  }
+
+  function drawPixelDuck(duck) {
+    const turning = duck.turn > 0;
+    const rows = turning
+      ? (duck.mallard ? PIXEL_DUCK_MALLARD_FRONT : PIXEL_DUCK_WHITE_FRONT)
+      : (duck.mallard ? PIXEL_DUCK_MALLARD : PIXEL_DUCK_WHITE);
+    const width = rows[0].length;
+    const x = Math.round(duck.x / pixel);
+    const y = Math.round(duck.y / pixel);
+    const ox = x - Math.floor(width / 2);
+    const oy = y - (turning ? 4 : 3);
+    pixelDuckFace = turning ? 1 : duck.face;
+    pctx.save();
+    if (reflectionLevel !== "off") {
+      pctx.globalAlpha = reflectionLevel === "soft" ? 0.32 : 0.5;
+      paintPixelDuck(ox, oy + rows.length, rows, PIXEL_DUCK_REFLECT, true);
+      pctx.globalAlpha = 1;
+    }
+    paintPixelDuck(ox, oy, rows, PIXEL_DUCK_COLORS, false);
+    pctx.restore();
+  }
+
+  function drawVoxelDuckBox(box, a, mirror) {
+    drawVoxelBoatBox(box, a, mirror);
+  }
+
+  function voxelDuckBoxes(mallard) {
+    if (mallard) {
+      return [
+        [0.05, 0.55, 0.35, 0.85, 0.45, 0.95, 240, 188, 85],
+        [0.4, 2.35, 0, 1.05, 0.2, 1.35, 224, 160, 58],
+        [2.15, 3.05, 0.85, 2.05, 0.4, 1.2, 47, 154, 88],
+        [2.95, 3.7, 1.15, 1.5, 0.6, 1.05, 226, 178, 58],
+      ];
+    }
+    return [
+      [0.05, 0.55, 0.35, 0.85, 0.45, 0.95, 255, 250, 242],
+      [0.4, 2.35, 0, 1.05, 0.2, 1.35, 244, 239, 228],
+      [2.15, 3.05, 0.85, 2.05, 0.4, 1.2, 247, 241, 230],
+      [2.95, 3.75, 1.15, 1.5, 0.6, 1.05, 224, 138, 50],
+    ];
+  }
+
+  function voxelDuckFrontBoxes(mallard) {
+    if (mallard) {
+      return [
+        [0.7, 1.5, 0.2, 0.7, 0.05, 0.4, 240, 188, 85],
+        [0.25, 1.95, 0, 1.05, 0.25, 1.45, 224, 160, 58],
+        [0.55, 1.65, 0.85, 2.05, 1.15, 2.05, 47, 154, 88],
+        [0.78, 1.42, 1.15, 1.5, 1.95, 2.45, 226, 178, 58],
+      ];
+    }
+    return [
+      [0.7, 1.5, 0.2, 0.7, 0.05, 0.4, 255, 250, 242],
+      [0.25, 1.95, 0, 1.05, 0.25, 1.45, 244, 239, 228],
+      [0.55, 1.65, 0.85, 2.05, 1.15, 2.05, 247, 241, 230],
+      [0.78, 1.42, 1.15, 1.5, 1.95, 2.5, 224, 138, 50],
+    ];
+  }
+
+  function drawVoxelDuck(duck) {
+    const boatA = Math.max(7, (isoA || 28) * 0.22) * duckScale() * 1.5;
+    const a = boatA * 0.44;
+    const bob = Math.sin(duck.phase * 1.6) * a * 0.05;
+    const turning = duck.turn > 0;
+    const boxes = turning ? voxelDuckFrontBoxes(duck.mallard) : voxelDuckBoxes(duck.mallard);
+    ctx.save();
+    ctx.translate(duck.x, duck.y + bob);
+    ctx.scale(turning ? 1 : duck.face, 1);
+    if (reflectionLevel !== "off") {
+      ctx.save();
+      ctx.globalAlpha = reflectionLevel === "soft" ? 0.3 : 0.48;
+      const wobble = reflectionLevel === "full" ? Math.sin(duck.phase * 1.7) * 1.1 : 0;
+      ctx.translate(wobble, Math.max(1, a * 0.12));
+      for (const box of boxes) drawVoxelDuckBox(box, a, true);
+      ctx.restore();
+    }
+    for (const box of boxes) drawVoxelDuckBox(box, a, false);
+    ctx.fillStyle = duck.mallard ? "#102018" : "#2a241c";
+    const eyeSize = Math.max(2, a * 0.16);
+    if (turning) {
+      const leftEye = voxelBoatPoint(0.78, 1.7, 2.0, a, false);
+      const rightEye = voxelBoatPoint(1.28, 1.7, 2.0, a, false);
+      ctx.fillRect(leftEye[0], leftEye[1], eyeSize, eyeSize);
+      ctx.fillRect(rightEye[0], rightEye[1], eyeSize, eyeSize);
+    } else {
+      const eye = voxelBoatPoint(2.45, 1.7, 1.15, a, false);
+      ctx.fillRect(eye[0], eye[1], eyeSize, eyeSize);
+    }
+    ctx.restore();
+  }
+
   function drawOverlays(dt) {
+    drawDucks(dt);
     drawBoat(dt);
     drawWinPlane();
   }

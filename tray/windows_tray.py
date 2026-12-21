@@ -72,6 +72,7 @@ def shown_view(value: str | None) -> str | None:
 def stored_view(value: str | None) -> str:
     return "4:1" if value == "banner" else "21:9"
 FPS_CHOICES = ((15, "15"), (30, "30"), (60, "60"), (120, "120"))
+DUCK_WINDOWS = (("off", "Disable"), ("24h", "24h"), ("7d", "7D"), ("month", "Month"))
 PARTICLE_CHOICES = (("few", "Few"), ("normal", "Normal"), ("many", "Many"))
 REFLECTION_CHOICES = (("off", "Off"), ("soft", "Sparse"), ("full", "Full"))
 SCHEME_MODES = (("manual", "One scheme"), ("clock", "Time of day"))
@@ -535,6 +536,7 @@ class SettingsWindow:
             "Amber windows: a block proposal arrived on the network.",
             "Sailboat: no-block chance. Left is 100%, right is 1%. It sinks at 0%.",
             "Heart moon: this node sent a heartbeat. It stays for one minute.",
+            "Ducks: one duck for each block this node won. Every fifth duck is a mallard.",
         ):
             ttk.Label(self.body, text=line, wraplength=440).pack(anchor="w")
 
@@ -659,6 +661,23 @@ class SettingsWindow:
         ttk.Label(self.body, text="The mirrored skyline and lights on the water.", wraplength=440).pack(anchor="w")
         self.reflections = tk.StringVar()
         self._choices(REFLECTION_CHOICES, self.reflections, self.on_reflections)
+        self._heading("Ducks")
+        ttk.Label(
+            self.body,
+            text="Each duck is one block this node won over the selected time frame. Every fifth duck is a mallard. 24h resets every day at the time entered below (24 hour time). 7D resets every Monday at the set time. Month resets on the 1st at the set time.",
+            wraplength=440,
+        ).pack(anchor="w")
+        self.duck_window = tk.StringVar()
+        self._choices(DUCK_WINDOWS, self.duck_window, self.on_duck_window)
+        reset_row = ttk.Frame(self.body)
+        reset_row.pack(fill="x", pady=4)
+        ttk.Label(reset_row, text="Reset time").pack(side="left")
+        self.duck_reset = ttk.Entry(reset_row, width=7)
+        self.duck_reset.pack(side="left", padx=(8, 0))
+        self.duck_reset.bind("<FocusOut>", self.on_duck_reset)
+        self.duck_reset.bind("<Return>", self.on_duck_reset)
+        self.duck_reset_note = ttk.Label(self.body, text="Use a time like 00:00.")
+        self.duck_reset_note.pack(anchor="w")
         ttk.Button(self.body, text="Test Block Win Animation", command=self.on_test).pack(anchor="w", pady=(12, 4))
         ttk.Button(self.body, text="Test Heartbeat Animation", command=self.on_heartbeat_test).pack(anchor="w")
         self.refresh_choices()
@@ -702,6 +721,10 @@ class SettingsWindow:
         self.fps.set(str(data.get("fps") if data.get("fps") in dict(FPS_CHOICES) else 30))
         self.particles.set(data.get("particles") if data.get("particles") in dict(PARTICLE_CHOICES) else "normal")
         self.reflections.set(data.get("reflections") if data.get("reflections") in dict(REFLECTION_CHOICES) else "full")
+        self.duck_window.set(data.get("duckWindow") if data.get("duckWindow") in dict(DUCK_WINDOWS) else "24h")
+        if self.win.focus_get() is not self.duck_reset:
+            self.duck_reset.delete(0, "end")
+            self.duck_reset.insert(0, str(data.get("duckReset") or "00:00"))
         self.scheme_mode.set(data.get("schemeMode") if data.get("schemeMode") in dict(SCHEME_MODES) else "manual")
         self.scheme.set(data.get("scheme") if data.get("scheme") in dict(SCHEMES) else "twilight")
         times = data.get("schemeTimes") if isinstance(data.get("schemeTimes"), dict) else DEFAULT_SCHEME_TIMES
@@ -858,6 +881,19 @@ class SettingsWindow:
 
     def on_reflections(self) -> None:
         self._save({"reflections": self.reflections.get()})
+
+    def on_duck_window(self) -> None:
+        self._save({"duckWindow": self.duck_window.get()})
+
+    def on_duck_reset(self, _event=None) -> None:
+        reset = clean_clock(self.duck_reset.get())
+        if not reset:
+            self.duck_reset_note.configure(text="Use a time like 00:00.")
+            return
+        if save_settings({"duckReset": reset}) is None:
+            self.tray.notify("Could not save", "Start or connect, then try Settings again.")
+            return
+        self.duck_reset_note.configure(text="Use a time like 00:00.")
 
     def on_scheme_mode(self) -> None:
         self._save({"schemeMode": self.scheme_mode.get()})

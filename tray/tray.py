@@ -62,6 +62,7 @@ def shown_view(value: str | None) -> str | None:
 def stored_view(value: str | None) -> str:
     return "4:1" if value == "banner" else "21:9"
 FPS_CHOICES = ((15, "15"), (30, "30"), (60, "60"), (120, "120"))
+DUCK_WINDOWS = (("off", "Disable"), ("24h", "24h"), ("7d", "7D"), ("month", "Month"))
 PARTICLE_CHOICES = (("few", "Few"), ("normal", "Normal"), ("many", "Many"))
 REFLECTION_CHOICES = (("off", "Off"), ("soft", "Sparse"), ("full", "Full"))
 SCHEME_MODES = (("manual", "One scheme"), ("clock", "Time of day"))
@@ -419,6 +420,7 @@ class SettingsWindow(Gtk.Window):
             "Amber windows: a block proposal arrived on the network.",
             "Sailboat: no-block chance. Left is 100%, right is 1%. It sinks at 0%.",
             "Heart moon: this node sent a heartbeat. It stays for one minute.",
+            "Ducks: one duck for each block this node won. Every fifth duck is a mallard.",
         ):
             label = Gtk.Label(label=line, xalign=0)
             label.set_line_wrap(True)
@@ -589,6 +591,25 @@ class SettingsWindow(Gtk.Window):
         box.pack_start(reflection_note, False, False, 0)
         self.reflection_buttons = self.choice_row(box, REFLECTION_CHOICES, self.on_reflections)
 
+        box.pack_start(self.heading("Ducks"), False, False, 0)
+        duck_note = Gtk.Label(
+            label="Each duck is one block this node won over the selected time frame. Every fifth duck is a mallard. 24h resets every day at the time entered below (24 hour time). 7D resets every Monday at the set time. Month resets on the 1st at the set time.",
+            xalign=0,
+        )
+        duck_note.set_line_wrap(True)
+        box.pack_start(duck_note, False, False, 0)
+        self.duck_buttons = self.choice_row(box, DUCK_WINDOWS, self.on_duck_window)
+        reset_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        reset_row.pack_start(Gtk.Label(label="Reset time"), False, False, 0)
+        self.duck_reset = Gtk.Entry()
+        self.duck_reset.set_width_chars(7)
+        self.duck_reset.connect("activate", self.on_duck_reset)
+        self.duck_reset.connect("focus-out-event", self.on_duck_reset_focus)
+        reset_row.pack_start(self.duck_reset, False, False, 0)
+        box.pack_start(reset_row, False, False, 0)
+        self.duck_reset_note = Gtk.Label(label="Use a time like 00:00.", xalign=0)
+        box.pack_start(self.duck_reset_note, False, False, 0)
+
         test = Gtk.Button(label="Test Block Win Animation")
         test.connect("clicked", self.on_test)
         box.pack_start(test, False, False, 6)
@@ -624,6 +645,8 @@ class SettingsWindow(Gtk.Window):
         fps = data.get("fps") if data.get("fps") in dict(FPS_CHOICES) else 30
         particles = data.get("particles") if data.get("particles") in dict(PARTICLE_CHOICES) else "normal"
         reflections = data.get("reflections") if data.get("reflections") in dict(REFLECTION_CHOICES) else "full"
+        duck_window = data.get("duckWindow") if data.get("duckWindow") in dict(DUCK_WINDOWS) else "24h"
+        duck_reset = data.get("duckReset") if isinstance(data.get("duckReset"), str) else "00:00"
         scheme_mode = data.get("schemeMode") if data.get("schemeMode") in dict(SCHEME_MODES) else "manual"
         scheme = data.get("scheme") if data.get("scheme") in dict(SCHEMES) else "twilight"
         scheme_times = data.get("schemeTimes") if isinstance(data.get("schemeTimes"), dict) else DEFAULT_SCHEME_TIMES
@@ -647,6 +670,12 @@ class SettingsWindow(Gtk.Window):
             button.handler_block_by_func(self.on_reflections)
             button.set_active(value == reflections)
             button.handler_unblock_by_func(self.on_reflections)
+        for value, button in self.duck_buttons.items():
+            button.handler_block_by_func(self.on_duck_window)
+            button.set_active(value == duck_window)
+            button.handler_unblock_by_func(self.on_duck_window)
+        if not self.duck_reset.has_focus():
+            self.duck_reset.set_text(duck_reset)
         self.background_button.set_label(
             "Stop desktop background" if wallpaper_running() else "Use as desktop background"
         )
@@ -864,6 +893,30 @@ class SettingsWindow(Gtk.Window):
             notify("Could not save", "Start or connect, then try Settings again.")
             return
         self.scheme_time_note.set_text("Each scheme needs a start and end, like 06:00. A range can cross midnight.")
+        self.refresh_choices()
+
+    def on_duck_window(self, button: Gtk.ToggleButton, value: str) -> None:
+        if not button.get_active():
+            button.set_active(True)
+            return
+        if save_settings({"duckWindow": value}) is None:
+            notify("Could not save", "Start or connect, then try Settings again.")
+            return
+        self.refresh_choices()
+
+    def on_duck_reset_focus(self, _entry: Gtk.Entry, _event) -> bool:
+        self.on_duck_reset(_entry)
+        return False
+
+    def on_duck_reset(self, _entry: Gtk.Entry) -> None:
+        reset = self.clean_clock(self.duck_reset.get_text())
+        if not reset:
+            self.duck_reset_note.set_text("Use a time like 00:00.")
+            return
+        if save_settings({"duckReset": reset}) is None:
+            notify("Could not save", "Start or connect, then try Settings again.")
+            return
+        self.duck_reset_note.set_text("Use a time like 00:00.")
         self.refresh_choices()
 
     def on_reflections(self, button: Gtk.ToggleButton, value: str) -> None:

@@ -378,5 +378,8 @@ class PublicFeed:
         if won:
             hooks["note_created"](round_number)
             self.last_proposed = max(self.last_proposed, round_number)
+            record = hooks.get("record_win")
+            if record:
+                record(round_number, block["proposer"])
             hooks["publish"]({"kind": "won-block", "round": round_number, "sender": block["proposer"]})
             hooks["announce_win"](round_number)

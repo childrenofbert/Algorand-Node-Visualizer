@@ -4,7 +4,7 @@ A skyline view of Algorand node activity.
 
 A small firework means this node cast a vote. A medium firework means this node proposed a block. Grand multiple fireworks means this node won a block proposal, and a UFO pulls a banner across the screen with block/reward details.
 
-The red antenna lights mean a new block was created. Blue windows show network votes seen by the node. Amber windows show a network proposal seen by the node. The boat shows the node's current no-block probability (boat at the far left means 100%, far right means 1%, the boat sinks if you hit 0%) . When this node sends a heartbeat, the moon/sun becomes a beating heart for one minute.
+The red antenna lights mean a new block was created. Blue windows show network votes seen by the node. Amber windows show a network proposal seen by the node. The boat shows the node's current no-block probability (boat at the far left means 100%, far right means 1%, the boat sinks if you hit 0%) . When this node sends a heartbeat, the moon/sun becomes a beating heart for one minute. Ducks on the right half of the water show how many blocks this node has won. Each duck is one win. White ducks are the usual ones, and every fifth duck is a mallard. In Settings, under Ducks, choose Disable, 24h, 7D, or Month, and the time of day the count resets. Disable hides the ducks. When the count resets, the ducks swim off to the right.
 
 This app only reads. It does not change node settings, lock node files, or raise logging.
 
