@@ -330,7 +330,7 @@
       x: hash(i + 4) * width,
       y: height * (0.1 + hash(i + 9) * 0.16),
       s: 0.85 + hash(i + 15) * 0.7,
-      speed: 6 + hash(i + 21) * 8,
+      speed: 1.4 + hash(i + 21) * 1.6,
     }));
     birds.length = 0;
     for (let i = 0; i < 3; i += 1) {
@@ -732,8 +732,8 @@
       ctx.fillRect(x, y, 2, 2);
     }
     ctx.globalAlpha = 1;
-    drawLife(ctx, t, dt);
     if (opts.drawMoon) opts.drawMoon();
+    drawLife(ctx, t, dt);
     ctx.drawImage(city, 0, 0);
     if (opts.beacon > 0.05) {
       for (const b of mid) {
@@ -1103,17 +1103,18 @@
     ctx.fill();
     ctx.strokeStyle = tone.edge;
     ctx.stroke();
-    ctx.fillStyle = tone.ufo[1];
-    ctx.beginPath();
-    ctx.ellipse(planeX + 26, y + bannerH * 0.26, 13, 11, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
     ctx.fillStyle = tone.ufo[2];
     for (let i = 0; i < 5; i += 1) {
       ctx.beginPath();
       ctx.arc(planeX + 10 + i * 8, y + bannerH * 0.58, 2.2, 0, Math.PI * 2);
       ctx.fill();
     }
+    ctx.fillStyle = tone.ufo[1];
+    ctx.beginPath();
+    ctx.ellipse(planeX + 26, y + bannerH * 0.26, 13, 11, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = tone.edge;
+    ctx.stroke();
     ctx.restore();
   }
 
