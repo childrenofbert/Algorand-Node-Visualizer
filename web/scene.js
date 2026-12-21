@@ -5,7 +5,7 @@
   const buffer = document.createElement("canvas");
   const pctx = buffer.getContext("2d", { alpha: false });
   const savedStyle = localStorage.getItem("nodeSkyStyle");
-  let style = savedStyle === "pixel" || savedStyle === "voxel" ? savedStyle : "default";
+  let style = savedStyle === "pixel" || savedStyle === "voxel" || savedStyle === "paper" ? savedStyle : "default";
   const savedView = localStorage.getItem("nodeSkyView");
   const aspect = innerWidth / Math.max(1, innerHeight);
   let view = normalizeView(savedView) || (aspect >= 3 ? "banner" : "desktop");
@@ -555,6 +555,10 @@
     shore = waterTop;
     if (style === "pixel") layoutSkyline();
     else if (style === "voxel") layoutVoxels();
+    else if (style === "paper" && window.NodePaper) {
+      NodePaper.setScheme(scheme);
+      NodePaper.layout(innerWidth, innerHeight, layoutView());
+    }
     else layoutDefaultSkyline();
     canvas.style.imageRendering = style === "pixel" ? "pixelated" : "auto";
   }
@@ -569,10 +573,11 @@
     defaultSparks.length = 0;
     defaultRings.length = 0;
     defaultFlashes.length = 0;
+    if (window.NodePaper) NodePaper.reset();
   }
 
   function setStyle(next) {
-    const chosen = next === "voxel" || next === "pixel" ? next : "default";
+    const chosen = next === "voxel" || next === "pixel" || next === "paper" ? next : "default";
     if (chosen === style) return;
     style = chosen;
     localStorage.setItem("nodeSkyStyle", style);
@@ -581,6 +586,8 @@
     targetFps = 30;
     ctx.imageSmoothingEnabled = style !== "pixel";
     canvas.style.imageRendering = style === "pixel" ? "pixelated" : "auto";
+    scenePainted = false;
+    schemeFade = null;
     resize();
   }
 
@@ -638,6 +645,7 @@
     if (chosen === scheme) return;
     beginSchemeFade();
     scheme = chosen;
+    if (window.NodePaper) NodePaper.setScheme(scheme);
     pixelSky = null;
     defaultCache = null;
     defaultSky = null;
@@ -667,7 +675,7 @@
 
   function applySettings(data) {
     if (!data || typeof data !== "object") return;
-    if (data.style === "default" || data.style === "pixel" || data.style === "voxel") setStyle(data.style);
+    if (data.style === "default" || data.style === "pixel" || data.style === "voxel" || data.style === "paper") setStyle(data.style);
     if (normalizeView(data.view)) setView(data.view);
     if (data.fps === 15 || data.fps === 30 || data.fps === 60 || data.fps === 120) targetFps = data.fps;
     if (data.particles === "few" || data.particles === "normal" || data.particles === "many") particleLevel = data.particles;
@@ -806,6 +814,10 @@
       launchDefault(kind);
       return;
     }
+    if (style === "paper" && window.NodePaper) {
+      NodePaper.launch(kind);
+      return;
+    }
     const pool = mid.length ? mid : near;
     const open = pool.filter((b) => b.x > pw * 0.18 && b.x < pw * 0.78);
     const roof = (open.length ? open : pool)[Math.floor(Math.random() * (open.length || pool.length || 1))];
@@ -877,6 +889,10 @@
     if (style === "default") {
       const top = defaultGround || innerHeight * 0.86;
       return { top, bottom: innerHeight, depth: innerHeight - top };
+    }
+    if (style === "paper") {
+      const top = window.NodePaper ? NodePaper.ground() : innerHeight * 0.86;
+      return { top: top || innerHeight * 0.86, bottom: innerHeight, depth: innerHeight - (top || innerHeight * 0.86) };
     }
     const top = innerHeight * (waterTop / Math.max(1, ph));
     return { top, bottom: innerHeight, depth: innerHeight - top };
@@ -1292,6 +1308,7 @@
     if (!boat) return;
     if (style === "pixel") drawPixelBoat(boat);
     else if (style === "voxel") drawVoxelBoat(boat);
+    else if (style === "paper" && window.NodePaper) NodePaper.drawBoat(ctx, boat);
     else drawDefaultBoat(boat);
   }
 
@@ -1494,6 +1511,10 @@
       drawVoxelHeartMoon(mix.heart, mix.beat);
       return;
     }
+    if (style === "paper" && window.NodePaper) {
+      NodePaper.drawMoon(ctx, defaultMoonSpot(), mix.moon, mix.heart, mix.beat);
+      return;
+    }
     drawDefaultMoonLive(mix.moon);
     drawDefaultHeartMoon(mix.heart, mix.beat);
   }
@@ -1507,6 +1528,7 @@
   function hugeShellCount() {
     if (style === "voxel") return voxelShells.filter((shell) => shell.kind === "huge").length;
     if (style === "default") return defaultShells.filter((shell) => shell.kind === "huge").length;
+    if (style === "paper" && window.NodePaper) return NodePaper.hugeCount();
     return shells.filter((shell) => shell.kind === "huge").length;
   }
 
@@ -1849,6 +1871,7 @@
     if (!pose) return;
     if (style === "pixel") drawPixelWinPlane(pose);
     else if (style === "voxel") drawVoxelWinPlane(pose);
+    else if (style === "paper" && window.NodePaper) NodePaper.drawWinPlane(ctx, pose);
     else drawDefaultWinPlane(pose);
   }
 
@@ -2025,6 +2048,7 @@
       if (duck.wait > 0) continue;
       if (style === "pixel") drawPixelDuck(duck);
       else if (style === "voxel") drawVoxelDuck(duck);
+      else if (style === "paper" && window.NodePaper) NodePaper.drawDuck(ctx, duck, duckScale());
       else drawDefaultDuck(duck);
     }
   }
@@ -2376,6 +2400,10 @@
       lightDefaultWindows(kind, amount);
       return;
     }
+    if (style === "paper" && window.NodePaper) {
+      NodePaper.light(kind, amount);
+      return;
+    }
     if (amount <= 0 || !mid.length) return;
     const tone = kind === "proposal" ? 3 : kind === "cert" ? 2 : 1;
     const picks = Math.min(kind === "proposal" ? 10 : 18, Math.max(3, Math.ceil(amount / (kind === "proposal" ? 1 : 8))));
@@ -2602,6 +2630,10 @@
       decayHeldWindows(defaultNear, dt, 0.95);
       return;
     }
+    if (style === "paper" && window.NodePaper) {
+      NodePaper.decay(dt);
+      return;
+    }
     decayHeldWindows(style === "voxel" ? [voxelWin] : mid, dt, 0.7);
   }
 
@@ -2679,6 +2711,21 @@
     }
     if (style === "default") {
       drawDefaultScene(now, dt);
+      drawOverlays(dt);
+      drawSchemeFade(now);
+      scenePainted = true;
+      scheduleFrame();
+      return;
+    }
+    if (style === "paper" && window.NodePaper) {
+      NodePaper.draw(ctx, {
+        scheme,
+        now,
+        dt,
+        reflections: reflectionLevel,
+        beacon,
+        drawMoon: drawMoonLayer,
+      });
       drawOverlays(dt);
       drawSchemeFade(now);
       scenePainted = true;

@@ -47,7 +47,7 @@ HOST = "127.0.0.1"
 PORT = 8765
 PAGE = f"http://{HOST}:{PORT}"
 SETTINGS_URL = f"{PAGE}/api/settings"
-STYLES = (("default", "Slop"), ("pixel", "Pixel"), ("voxel", "Voxel"))
+STYLES = (("default", "Slop"), ("pixel", "Pixel"), ("voxel", "Voxel"), ("paper", "Paper"))
 VIEWS = (("desktop", "Desktop"), ("banner", "Banner"))
 
 
