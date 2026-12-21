@@ -326,11 +326,12 @@
     near = makeLayer(88, 210, 58, 108, 19, scale, 14);
     const tallest = mid.filter((b) => b.x > 30 && b.x + b.w < width - 30).sort((a, b) => b.h - a.h).slice(0, 4);
     for (const building of tallest) building.antenna = true;
+    const pace = [1.28, 2.12, 1.64, 2.48];
     clouds = [0, 1, 2, 3].map((i) => ({
       x: hash(i + 4) * width,
       y: height * (0.1 + hash(i + 9) * 0.16),
       s: 0.85 + hash(i + 15) * 0.7,
-      speed: 1.4 + hash(i + 21) * 1.6,
+      speed: pace[i] + hash(i + 21) * 0.18,
     }));
     birds.length = 0;
     for (let i = 0; i < 3; i += 1) {
