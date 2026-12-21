@@ -1961,6 +1961,159 @@
     };
   }
 
+  function boatHullKeepOut(bounds) {
+    const scale = duckScale();
+    const boatScale = layoutView() === "4:1" ? 0.72 : Math.max(0.85, Math.min(1.25, innerWidth / 1600));
+    let rx;
+    let ry;
+    if (style === "pixel") {
+      rx = 19 * pixel;
+      ry = 7 * pixel;
+    } else if (style === "voxel") {
+      rx = 58 * boatScale;
+      ry = 18 * boatScale;
+    } else if (style === "paper") {
+      rx = 42 * boatScale;
+      ry = 16 * boatScale;
+    } else {
+      rx = 40 * boatScale;
+      ry = 16 * boatScale;
+    }
+    const boatY = boatWaterY();
+    const lane = Math.max(12, 14 * scale);
+    const room = Math.min(boatY - bounds.top, bounds.bottom - boatY);
+    ry = Math.min(ry, Math.max(8, room - lane));
+    return { x: boatX, y: boatY, rx, ry };
+  }
+
+  function duckHitsHull(x, y, hull, pad) {
+    const rx = hull.rx + pad;
+    const ry = hull.ry + pad;
+    const dx = (x - hull.x) / rx;
+    const dy = (y - hull.y) / ry;
+    return dx * dx + dy * dy < 1;
+  }
+
+  function duckPathHitsHull(x1, y1, x2, y2, hull, pad) {
+    for (let i = 0; i <= 10; i += 1) {
+      const t = i / 10;
+      if (duckHitsHull(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, hull, pad)) return true;
+    }
+    return false;
+  }
+
+  function clampDuckPoint(x, y, bounds) {
+    return {
+      x: Math.max(bounds.left, Math.min(bounds.right, x)),
+      y: Math.max(bounds.top, Math.min(bounds.bottom, y)),
+    };
+  }
+
+  function duckAroundSpots(hull, bounds) {
+    const gap = 12;
+    const raw = [
+      { x: hull.x - hull.rx - gap, y: hull.y },
+      { x: hull.x + hull.rx + gap, y: hull.y },
+      { x: hull.x, y: hull.y - hull.ry - gap },
+      { x: hull.x, y: hull.y + hull.ry + gap },
+      { x: hull.x - hull.rx - gap, y: hull.y - hull.ry - gap },
+      { x: hull.x + hull.rx + gap, y: hull.y - hull.ry - gap },
+      { x: hull.x - hull.rx - gap, y: hull.y + hull.ry + gap },
+      { x: hull.x + hull.rx + gap, y: hull.y + hull.ry + gap },
+    ];
+    const spots = [];
+    for (const point of raw) {
+      const clamped = clampDuckPoint(point.x, point.y, bounds);
+      if (!duckHitsHull(clamped.x, clamped.y, hull, 2)) spots.push(clamped);
+    }
+    return spots;
+  }
+
+  function nudgeDuckDestOffBoat(duck, bounds) {
+    if (!boatReady || duck.destX == null) return;
+    const hull = boatHullKeepOut(bounds);
+    if (!duckHitsHull(duck.destX, duck.destY, hull, 8)) return;
+    const spots = duckAroundSpots(hull, bounds);
+    let best = null;
+    let bestDist = Infinity;
+    for (const spot of spots) {
+      const dist = Math.hypot(spot.x - duck.destX, spot.y - duck.destY);
+      if (dist < bestDist) {
+        best = spot;
+        bestDist = dist;
+      }
+    }
+    if (best) {
+      duck.destX = best.x;
+      duck.destY = best.y;
+    }
+  }
+
+  function duckRouteTarget(duck, destX, destY, bounds) {
+    if (!boatReady) {
+      duck.viaX = null;
+      return { x: destX, y: destY };
+    }
+    const hull = boatHullKeepOut(bounds);
+    const pad = 6;
+    const pathClear = !duckHitsHull(duck.x, duck.y, hull, pad) && !duckPathHitsHull(duck.x, duck.y, destX, destY, hull, pad);
+    if (pathClear) {
+      duck.viaX = null;
+      return { x: destX, y: destY };
+    }
+    if (
+      duck.viaX != null
+      && Math.hypot(duck.viaX - duck.x, duck.viaY - duck.y) > 16
+      && !duckPathHitsHull(duck.x, duck.y, duck.viaX, duck.viaY, hull, 2)
+    ) {
+      return { x: duck.viaX, y: duck.viaY };
+    }
+    const spots = duckAroundSpots(hull, bounds);
+    let best = null;
+    let bestScore = Infinity;
+    for (const spot of spots) {
+      if (Math.hypot(spot.x - duck.x, spot.y - duck.y) < 16) continue;
+      if (duckPathHitsHull(duck.x, duck.y, spot.x, spot.y, hull, 2)) continue;
+      const onward = duckPathHitsHull(spot.x, spot.y, destX, destY, hull, pad) ? 70 : 0;
+      const score = Math.hypot(spot.x - duck.x, spot.y - duck.y) * 0.55 + Math.hypot(destX - spot.x, destY - spot.y) + onward;
+      if (score < bestScore) {
+        best = spot;
+        bestScore = score;
+      }
+    }
+    if (!best) {
+      duck.viaX = null;
+      return { x: destX, y: destY };
+    }
+    duck.viaX = best.x;
+    duck.viaY = best.y;
+    return best;
+  }
+
+  function separateDuckFromBoat(duck, bounds) {
+    if (!boatReady) return;
+    const hull = boatHullKeepOut(bounds);
+    if (!duckHitsHull(duck.x, duck.y, hull, 1)) return;
+    const spots = duckAroundSpots(hull, bounds);
+    let best = null;
+    let bestDist = Infinity;
+    for (const spot of spots) {
+      const sameSide = (duck.y - hull.y) * (spot.y - hull.y) >= 0 || Math.abs(duck.x - hull.x) > hull.rx;
+      const dist = Math.hypot(spot.x - duck.x, spot.y - duck.y) + (sameSide ? 0 : 80);
+      if (dist < bestDist) {
+        best = spot;
+        bestDist = dist;
+      }
+    }
+    if (!best) return;
+    duck.x += (best.x - duck.x) * 0.4;
+    duck.y += (best.y - duck.y) * 0.4;
+    if (duckHitsHull(duck.x, duck.y, hull, 1)) {
+      duck.x = best.x;
+      duck.y = best.y;
+    }
+  }
+
   function pickDuckDest(duck, bounds) {
     const spanX = Math.max(40, bounds.right - bounds.left);
     const spanY = Math.max(16, bounds.bottom - bounds.top);
@@ -1969,17 +2122,12 @@
     else if (roll < 0.58) duck.destX = bounds.left + Math.random() * spanX * 0.18;
     else duck.destX = bounds.left + Math.random() * spanX;
     duck.destY = bounds.top + Math.random() * spanY;
-    if (boatReady && Math.abs(duck.destX - boatX) < 90 * duckScale()) {
-      duck.destX = duck.destX < boatX
-        ? Math.max(bounds.left, boatX - 110 * duckScale())
-        : Math.min(bounds.right, boatX + 110 * duckScale());
-    }
+    nudgeDuckDestOffBoat(duck, bounds);
     duck.destUntil = duck.phase + 5 + Math.random() * 6;
   }
 
   function stepDucks(dt) {
     const bounds = duckSwimBounds();
-    const boatY = boatWaterY();
     for (let i = ducks.length - 1; i >= 0; i -= 1) {
       const duck = ducks[i];
       if (duck.wait > 0) {
@@ -1988,31 +2136,41 @@
       }
       duck.phase += dt;
       if (duck.leaving) {
-        aimDuck(duck, 1, dt);
-        duck.vx += (48 - duck.vx) * Math.min(1, dt * 1.4);
+        const exit = duckRouteTarget(duck, innerWidth + 60, duck.y, {
+          left: bounds.left,
+          right: innerWidth + 80,
+          top: bounds.top,
+          bottom: bounds.bottom,
+        });
+        aimDuck(duck, exit.x >= duck.x ? 1 : -1, dt);
+        duck.vx += ((exit.x - duck.x) * 0.7 - duck.vx) * Math.min(1, dt * 1.4);
+        duck.vy += ((exit.y - duck.y) * 0.8 - duck.vy) * Math.min(1, dt * 1.4);
+        duck.vx = Math.max(-58, Math.min(58, duck.vx));
+        duck.vy = Math.max(-22, Math.min(22, duck.vy));
         duck.x += duck.vx * dt;
-        duck.y += Math.sin(duck.phase * 1.3) * 6 * dt;
+        duck.y += duck.vy * dt + Math.sin(duck.phase * 1.3) * 6 * dt;
+        separateDuckFromBoat(duck, {
+          left: bounds.left,
+          right: innerWidth + 80,
+          top: bounds.top,
+          bottom: bounds.bottom,
+        });
         if (duck.x > innerWidth + 80) ducks.splice(i, 1);
         continue;
       }
       if (duck.destX == null || duck.phase >= duck.destUntil || Math.hypot(duck.destX - duck.x, duck.destY - duck.y) < 18) {
         pickDuckDest(duck, bounds);
       }
-      let targetX = duck.destX;
-      let targetY = duck.destY;
-      const boatGap = 100 * duckScale();
-      if (boatReady && Math.hypot(duck.x - boatX, duck.y - boatY) < boatGap) {
-        targetX = duck.x < boatX ? Math.max(bounds.left, boatX - boatGap) : Math.min(bounds.right, boatX + boatGap);
-        targetY = duck.y < boatY ? Math.max(bounds.top, boatY - 36 * duckScale()) : Math.min(bounds.bottom, boatY + 36 * duckScale());
-      }
-      duck.vx += ((targetX - duck.x) * 0.42 - duck.vx) * Math.min(1, dt * 1.1);
-      duck.vy += ((targetY - duck.y) * 0.5 - duck.vy) * Math.min(1, dt * 1.1);
+      const target = duckRouteTarget(duck, duck.destX, duck.destY, bounds);
+      duck.vx += ((target.x - duck.x) * 0.42 - duck.vx) * Math.min(1, dt * 1.1);
+      duck.vy += ((target.y - duck.y) * 0.5 - duck.vy) * Math.min(1, dt * 1.1);
       duck.vx = Math.max(-58, Math.min(58, duck.vx));
-      duck.vy = Math.max(-18, Math.min(18, duck.vy));
+      duck.vy = Math.max(-22, Math.min(22, duck.vy));
       duck.x += duck.vx * dt;
       duck.y += duck.vy * dt + Math.sin(duck.phase * 1.6) * 3 * dt;
       if (duck.x < bounds.left) duck.x += (bounds.left - duck.x) * Math.min(1, dt * 2);
       if (duck.x > bounds.right && duck.x < innerWidth) duck.x += (bounds.right - duck.x) * Math.min(1, dt * 2);
+      separateDuckFromBoat(duck, bounds);
       if (Math.abs(duck.vx) > 2) aimDuck(duck, duck.vx < 0 ? -1 : 1, dt);
       else if (duck.turn > 0) aimDuck(duck, duck.nextFace, dt);
     }
@@ -2033,11 +2191,10 @@
         a.y -= (dy / dist) * push * 0.45;
         b.y += (dy / dist) * push * 0.45;
       }
-      if (boatReady && Math.hypot(a.x - boatX, a.y - boatY) < 64 * duckScale()) {
-        a.x += a.x < boatX ? -10 : 10;
-      }
+      separateDuckFromBoat(a, bounds);
       a.x = Math.max(bounds.left, Math.min(bounds.right, a.x));
       a.y = Math.max(bounds.top, Math.min(bounds.bottom, a.y));
+      separateDuckFromBoat(a, bounds);
     }
   }
 
