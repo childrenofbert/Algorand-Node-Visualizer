@@ -21,15 +21,51 @@ LOG_FILE = STATE / "float-window.log"
 LAYERS = {"normal", "above", "overlay"}
 
 user32 = ctypes.windll.user32
+shell32 = ctypes.windll.shell32
+dwmapi = ctypes.windll.dwmapi
 GWL_STYLE = -16
 WS_THICKFRAME = 0x00040000
+WS_CAPTION = 0x00C00000
+WS_BORDER = 0x00800000
 HWND_TOPMOST = -1
 HWND_NOTOPMOST = -2
 SWP_NOSIZE = 0x0001
 SWP_NOMOVE = 0x0002
+SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
 SWP_FRAMECHANGED = 0x0020
 SWP_SHOWWINDOW = 0x0040
+HTLEFT = 10
+HTRIGHT = 11
+HTTOP = 12
+HTTOPLEFT = 13
+HTTOPRIGHT = 14
+HTBOTTOM = 15
+HTBOTTOMLEFT = 16
+HTBOTTOMRIGHT = 17
+RESIZE_HITS = {
+    HTLEFT,
+    HTRIGHT,
+    HTTOP,
+    HTTOPLEFT,
+    HTTOPRIGHT,
+    HTBOTTOM,
+    HTBOTTOMLEFT,
+    HTBOTTOMRIGHT,
+}
+VK_LBUTTON = 0x01
+DWMWA_NCRENDERING_POLICY = 2
+DWMNCRP_DISABLED = 1
+DWMWA_BORDER_COLOR = 34
+DWMWA_COLOR_NONE = 0xFFFFFFFE
+MIN_WIDTH = 320
+MIN_HEIGHT = 140
+ICON_PATH = Path(__file__).resolve().parent / "icon.png"
+_HWND = 0
+_RESIZE = None
+_RESIZE_LOCK = threading.Lock()
+
+user32.FindWindowW.restype = wintypes.HWND
 
 
 class RECT(ctypes.Structure):
@@ -39,6 +75,67 @@ class RECT(ctypes.Structure):
         ("right", ctypes.c_long),
         ("bottom", ctypes.c_long),
     ]
+
+
+class POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+RESIZE_SCRIPT = """
+(() => {
+  if (document.getElementById("nv-float-resize")) return;
+  const mark = document.createElement("div");
+  mark.id = "nv-float-resize";
+  mark.style.display = "none";
+  document.body.appendChild(mark);
+  const EDGE = 10;
+  const cursors = {
+    10: "ew-resize", 11: "ew-resize", 12: "ns-resize", 15: "ns-resize",
+    13: "nwse-resize", 17: "nwse-resize", 14: "nesw-resize", 16: "nesw-resize"
+  };
+  let resizing = false;
+  const edgeHit = (event) => {
+    const x = event.clientX;
+    const y = event.clientY;
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    const left = x <= EDGE;
+    const right = w - x <= EDGE;
+    const top = y <= EDGE;
+    const bottom = h - y <= EDGE;
+    if (top && left) return 13;
+    if (top && right) return 14;
+    if (bottom && left) return 16;
+    if (bottom && right) return 17;
+    if (left) return 10;
+    if (right) return 11;
+    if (top) return 12;
+    if (bottom) return 15;
+    return 0;
+  };
+  const setCursor = (hit) => {
+    const cursor = hit ? cursors[hit] : "";
+    document.documentElement.style.cursor = cursor;
+    if (document.body) document.body.style.cursor = cursor;
+  };
+  window.addEventListener("mousemove", (event) => {
+    if (!resizing) setCursor(edgeHit(event));
+  }, true);
+  window.addEventListener("mousedown", (event) => {
+    if (event.button !== 0) return;
+    const hit = edgeHit(event);
+    if (!hit || !window.pywebview || !window.pywebview.api) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    resizing = true;
+    setCursor(hit);
+    window.pywebview.api.begin_edge_resize(hit);
+  }, true);
+  window.addEventListener("mouseup", () => {
+    resizing = false;
+  }, true);
+})();
+"""
 
 
 def log(message: str) -> None:
@@ -66,8 +163,8 @@ def read_place() -> dict:
     layer = raw.get("layer")
     if layer in LAYERS:
         data["layer"] = layer
-    data["width"] = max(320, data["width"])
-    data["height"] = max(140, data["height"])
+    data["width"] = max(MIN_WIDTH, data["width"])
+    data["height"] = max(MIN_HEIGHT, data["height"])
     return data
 
 
@@ -82,24 +179,127 @@ def window_handle(window) -> int:
     native = getattr(window, "native", None)
     handle = getattr(native, "Handle", None)
     if handle is not None:
-        return int(handle.ToInt32())
+        return int(handle.ToInt64())
     return int(user32.FindWindowW(None, window.title) or 0)
 
 
-def apply_frame(hwnd: int) -> None:
+def icon_file() -> str:
+    STATE.mkdir(parents=True, exist_ok=True)
+    ico = STATE / "float-icon.ico"
+    try:
+        from PIL import Image
+
+        image = Image.open(ICON_PATH).convert("RGBA")
+        image.save(ico, sizes=[(16, 16), (32, 32), (48, 48), (256, 256)])
+        return str(ico)
+    except Exception as exc:
+        log(f"Could not prepare the window icon: {exc}")
+        return str(ICON_PATH)
+
+
+def hide_border(hwnd: int) -> None:
+    policy = ctypes.c_int(DWMNCRP_DISABLED)
+    dwmapi.DwmSetWindowAttribute(hwnd, DWMWA_NCRENDERING_POLICY, ctypes.byref(policy), 4)
+    color = ctypes.c_uint(DWMWA_COLOR_NONE)
+    dwmapi.DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, ctypes.byref(color), 4)
+
+
+def keep_borderless(hwnd: int) -> None:
     if not hwnd:
         return
     style = user32.GetWindowLongW(hwnd, GWL_STYLE)
-    user32.SetWindowLongW(hwnd, GWL_STYLE, style | WS_THICKFRAME)
+    wanted = style & ~WS_THICKFRAME & ~WS_CAPTION & ~WS_BORDER
+    if wanted != style:
+        user32.SetWindowLongW(hwnd, GWL_STYLE, wanted)
+        user32.SetWindowPos(
+            hwnd,
+            0,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+        )
+    hide_border(hwnd)
+
+
+def begin_resize(hwnd: int, hit: int) -> None:
+    global _RESIZE
+    point = POINT()
+    area = RECT()
+    if not hwnd or not user32.GetCursorPos(ctypes.byref(point)):
+        return
+    if not user32.GetWindowRect(hwnd, ctypes.byref(area)):
+        return
+    _RESIZE = (hit, point.x, point.y, area.left, area.top, area.right, area.bottom)
+
+
+def continue_resize(hwnd: int) -> None:
+    if _RESIZE is None or not hwnd:
+        return
+    hit, start_x, start_y, left, top, right, bottom = _RESIZE
+    point = POINT()
+    if not user32.GetCursorPos(ctypes.byref(point)):
+        return
+    dx = point.x - start_x
+    dy = point.y - start_y
+    if hit in (HTLEFT, HTTOPLEFT, HTBOTTOMLEFT):
+        left += dx
+    if hit in (HTRIGHT, HTTOPRIGHT, HTBOTTOMRIGHT):
+        right += dx
+    if hit in (HTTOP, HTTOPLEFT, HTTOPRIGHT):
+        top += dy
+    if hit in (HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT):
+        bottom += dy
+    if right - left < MIN_WIDTH:
+        if hit in (HTLEFT, HTTOPLEFT, HTBOTTOMLEFT):
+            left = right - MIN_WIDTH
+        else:
+            right = left + MIN_WIDTH
+    if bottom - top < MIN_HEIGHT:
+        if hit in (HTTOP, HTTOPLEFT, HTTOPRIGHT):
+            top = bottom - MIN_HEIGHT
+        else:
+            bottom = top + MIN_HEIGHT
     user32.SetWindowPos(
         hwnd,
         0,
-        0,
-        0,
-        0,
-        0,
-        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+        left,
+        top,
+        right - left,
+        bottom - top,
+        SWP_NOZORDER | SWP_NOACTIVATE,
     )
+
+
+def poll_resize(hwnd: int) -> None:
+    global _RESIZE
+    try:
+        while _RESIZE is not None and (user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000):
+            continue_resize(hwnd)
+            time.sleep(0.01)
+    finally:
+        _RESIZE = None
+        save_geometry(hwnd)
+
+
+def start_edge_resize(hit: int) -> None:
+    try:
+        hit = int(hit)
+    except (TypeError, ValueError):
+        return
+    if hit not in RESIZE_HITS:
+        return
+    hwnd = _HWND
+    if not hwnd:
+        return
+    with _RESIZE_LOCK:
+        if _RESIZE is not None:
+            return
+        begin_resize(hwnd, hit)
+        if _RESIZE is None:
+            return
+        threading.Thread(target=poll_resize, args=(hwnd,), daemon=True).start()
 
 
 def apply_layer(hwnd: int, layer: str) -> None:
@@ -107,6 +307,7 @@ def apply_layer(hwnd: int, layer: str) -> None:
         return
     insert = HWND_NOTOPMOST if layer == "normal" else HWND_TOPMOST
     user32.SetWindowPos(hwnd, insert, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)
+    hide_border(hwnd)
 
 
 def save_geometry(hwnd: int) -> None:
@@ -122,8 +323,42 @@ def save_geometry(hwnd: int) -> None:
     write_place({"x": area.left, "y": area.top, "width": width, "height": height})
 
 
+def install_page_controls(window) -> None:
+    window.evaluate_js(
+        """
+        (() => {
+          if (document.getElementById("nv-float-menu")) return;
+          const menu = document.createElement("div");
+          menu.id = "nv-float-menu";
+          menu.textContent = "Close window";
+          menu.style.cssText = "display:none;position:fixed;z-index:30;padding:6px 12px;background:#1b2430;color:#e8eef6;font:13px Segoe UI,sans-serif;border:1px solid #3a4a5c;cursor:pointer;";
+          const hide = () => { menu.style.display = "none"; };
+          menu.onclick = () => window.pywebview.api.close();
+          document.body.appendChild(menu);
+          window.addEventListener("contextmenu", (event) => {
+            event.preventDefault();
+            menu.style.display = "block";
+            menu.style.left = Math.min(event.clientX, window.innerWidth - 130) + "px";
+            menu.style.top = Math.min(event.clientY, window.innerHeight - 36) + "px";
+          });
+          window.addEventListener("click", hide);
+          window.addEventListener("keydown", (event) => {
+            if (event.key === "Escape") hide();
+          });
+        })();
+        """
+    )
+    window.evaluate_js(RESIZE_SCRIPT)
+
+
 def main() -> None:
+    global _HWND
     import webview
+
+    try:
+        shell32.SetCurrentProcessExplicitAppUserModelID("NodeVisualizer.FloatingSkyline")
+    except Exception as exc:
+        log(f"Could not set the taskbar identity: {exc}")
 
     place = read_place()
     window = webview.create_window(
@@ -137,63 +372,55 @@ def main() -> None:
         easy_drag=True,
         resizable=True,
         on_top=place["layer"] != "normal",
+        shadow=False,
         background_color="#05070c",
-        min_size=(320, 140),
+        min_size=(MIN_WIDTH, MIN_HEIGHT),
     )
     stop = threading.Event()
 
     def watch() -> None:
+        global _HWND
         last_layer = place["layer"]
         while not stop.wait(0.4):
             hwnd = window_handle(window)
             if not hwnd:
                 continue
+            _HWND = hwnd
+            keep_borderless(hwnd)
             layer = read_place()["layer"]
             if layer != last_layer or layer == "overlay":
                 apply_layer(hwnd, layer)
                 last_layer = layer
-            save_geometry(hwnd)
+            if _RESIZE is None:
+                save_geometry(hwnd)
+            try:
+                ready = window.evaluate_js(
+                    'Boolean(document.getElementById("nv-float-menu") && document.getElementById("nv-float-resize") && window.pywebview && window.pywebview.api && window.pywebview.api.begin_edge_resize)'
+                )
+                if not ready:
+                    install_page_controls(window)
+            except Exception:
+                pass
 
     def ready() -> None:
+        global _HWND
         hwnd = 0
         for _ in range(30):
             hwnd = window_handle(window)
             if hwnd:
                 break
             time.sleep(0.1)
-        apply_frame(hwnd)
+        _HWND = hwnd
+        keep_borderless(hwnd)
         apply_layer(hwnd, read_place()["layer"])
         threading.Thread(target=watch, daemon=True).start()
         log(f"Opened floating skyline {PAGE}")
 
     def on_loaded() -> None:
         try:
-            window.evaluate_js(
-                """
-                (() => {
-                  if (document.getElementById("nv-float-menu")) return;
-                  const menu = document.createElement("div");
-                  menu.id = "nv-float-menu";
-                  menu.textContent = "Close window";
-                  menu.style.cssText = "display:none;position:fixed;z-index:30;padding:6px 12px;background:#1b2430;color:#e8eef6;font:13px Segoe UI,sans-serif;border:1px solid #3a4a5c;cursor:pointer;";
-                  const hide = () => { menu.style.display = "none"; };
-                  menu.onclick = () => window.pywebview.api.close();
-                  document.body.appendChild(menu);
-                  window.addEventListener("contextmenu", (event) => {
-                    event.preventDefault();
-                    menu.style.display = "block";
-                    menu.style.left = Math.min(event.clientX, window.innerWidth - 130) + "px";
-                    menu.style.top = Math.min(event.clientY, window.innerHeight - 36) + "px";
-                  });
-                  window.addEventListener("click", hide);
-                  window.addEventListener("keydown", (event) => {
-                    if (event.key === "Escape") hide();
-                  });
-                })();
-                """
-            )
+            install_page_controls(window)
         except Exception as exc:
-            log(f"Could not add the close menu: {exc}")
+            log(f"Could not add the window controls: {exc}")
 
     def on_closed() -> None:
         stop.set()
@@ -203,12 +430,16 @@ def main() -> None:
         def close(self) -> None:
             window.destroy()
 
-    window.expose(Bridge().close)
+        def begin_edge_resize(self, hit) -> None:
+            start_edge_resize(hit)
+
+    bridge = Bridge()
+    window.expose(bridge.close, bridge.begin_edge_resize)
     window.events.loaded += on_loaded
     window.events.closed += on_closed
     window.events.resized += lambda *_args: save_geometry(window_handle(window))
     window.events.moved += lambda *_args: save_geometry(window_handle(window))
-    webview.start(ready)
+    webview.start(ready, icon=icon_file())
 
 
 if __name__ == "__main__":
