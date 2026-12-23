@@ -40,6 +40,16 @@ WALLPAPER = ROOT / "tray" / "wallpaper.py"
 WALLPAPER_PID = STATE / "wallpaper.pid"
 WALLPAPER_FLAG = STATE / "wallpaper.on"
 WALLPAPER_LOG = STATE / "wallpaper.log"
+FLOAT = ROOT / "tray" / "float.py"
+FLOAT_PID = STATE / "float.pid"
+FLOAT_LOG = STATE / "float.log"
+FLOAT_GEOM = STATE / "float-window.json"
+FLOAT_LAYER = STATE / "float-layer"
+FLOAT_LAYERS = (
+    ("normal", "Normal window"),
+    ("above", "Above normal windows"),
+    ("top", "Above everything, including full-screen apps"),
+)
 MODE_FILE = STATE / "linux-mode.json"
 CONNECT_FILE = STATE / "other-connect.json"
 AUTOSTART_FILE = Path.home() / ".config/autostart/node-visualizer.desktop"
@@ -524,6 +534,28 @@ class SettingsWindow(Gtk.Window):
         autostart_note.set_line_wrap(True)
         box.pack_start(autostart_note, False, False, 0)
 
+        box.pack_start(self.heading("Floating skyline"), False, False, 0)
+        float_note = Gtk.Label(
+            label="Open the skyline in its own window with no title bar. Drag the window to move it. Drag an edge to resize it. Right-click the window and choose Close. It stays open until you close it. The last size and place are remembered.",
+            xalign=0,
+        )
+        float_note.set_line_wrap(True)
+        box.pack_start(float_note, False, False, 0)
+        self.float_layer_buttons = {}
+        saved_layer = read_float_layer()
+        first_layer = None
+        for value, label in FLOAT_LAYERS:
+            button = Gtk.RadioButton.new_with_label_from_widget(first_layer, label)
+            if first_layer is None:
+                first_layer = button
+            button.set_active(value == saved_layer)
+            button.connect("toggled", self.on_float_layer, value)
+            box.pack_start(button, False, False, 0)
+            self.float_layer_buttons[value] = button
+        self.float_button = Gtk.Button(label="Open floating skyline")
+        self.float_button.connect("clicked", self.on_float)
+        box.pack_start(self.float_button, False, False, 0)
+
         self.share_heading = self.heading("Share with another computer")
         box.pack_start(self.share_heading, False, False, 0)
         self.remote_note = Gtk.Label(label=remote_help_text(), xalign=0)
@@ -621,6 +653,15 @@ class SettingsWindow(Gtk.Window):
         self.refresh_choices()
         self.show_all()
         self.refresh_choices()
+        GLib.timeout_add_seconds(1, self.refresh_float_button)
+
+    def refresh_float_button(self) -> bool:
+        if not self.get_visible():
+            return False
+        self.float_button.set_label(
+            "Close floating skyline" if float_running() else "Open floating skyline"
+        )
+        return True
 
     def heading(self, text: str) -> Gtk.Label:
         label = Gtk.Label(xalign=0)
@@ -678,6 +719,14 @@ class SettingsWindow(Gtk.Window):
             self.duck_reset.set_text(duck_reset)
         self.background_button.set_label(
             "Stop desktop background" if wallpaper_running() else "Use as desktop background"
+        )
+        saved_layer = read_float_layer()
+        for value, button in self.float_layer_buttons.items():
+            button.handler_block_by_func(self.on_float_layer)
+            button.set_active(value == saved_layer)
+            button.handler_unblock_by_func(self.on_float_layer)
+        self.float_button.set_label(
+            "Close floating skyline" if float_running() else "Open floating skyline"
         )
         self.autostart.handler_block_by_func(self.on_autostart)
         self.autostart.set_active(autostart_enabled())
@@ -947,6 +996,11 @@ class SettingsWindow(Gtk.Window):
                 background_error = start_wallpaper()
                 if background_error:
                     notify("Could not use desktop background", background_error)
+            if float_running():
+                stop_float()
+                float_error = start_float()
+                if float_error:
+                    notify("Could not open floating skyline", float_error)
             if read_mode() == "public":
                 webbrowser.open(current_page())
         self.refresh_choices()
@@ -999,6 +1053,23 @@ class SettingsWindow(Gtk.Window):
                 return
         self.refresh_choices()
 
+    def on_float_layer(self, button: Gtk.RadioButton, value: str) -> None:
+        if not button.get_active():
+            return
+        write_float_layer(value)
+        if float_running():
+            FLOAT_LAYER.write_text(value, encoding="utf-8")
+
+    def on_float(self, _button: Gtk.Button) -> None:
+        if float_running():
+            stop_float()
+        else:
+            error = start_float()
+            if error:
+                notify("Could not open floating skyline", error)
+                return
+        self.refresh_choices()
+
     def on_test(self, _button: Gtk.Button) -> None:
         if save_settings({"test": True}) is None:
             notify("Could not play", "Open the skyline, then try again.")
@@ -1009,6 +1080,112 @@ class SettingsWindow(Gtk.Window):
 
     def on_destroy(self, _window: Gtk.Window) -> None:
         self.tray.settings_window = None
+
+
+def read_float_layer() -> str:
+    try:
+        layer = FLOAT_LAYER.read_text(encoding="utf-8").strip()
+    except OSError:
+        layer = ""
+    if layer in dict(FLOAT_LAYERS):
+        return layer
+    try:
+        data = json.loads(FLOAT_GEOM.read_text(encoding="utf-8"))
+        layer = data.get("layer")
+    except Exception:
+        layer = ""
+    return layer if layer in dict(FLOAT_LAYERS) else "normal"
+
+
+def write_float_layer(layer: str) -> None:
+    if layer not in dict(FLOAT_LAYERS):
+        layer = "normal"
+    STATE.mkdir(parents=True, exist_ok=True)
+    FLOAT_LAYER.write_text(layer, encoding="utf-8")
+    try:
+        data = json.loads(FLOAT_GEOM.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            data = {}
+    except Exception:
+        data = {}
+    data["layer"] = layer
+    FLOAT_GEOM.write_text(json.dumps(data), encoding="utf-8")
+
+
+def float_pids() -> list[int]:
+    found: list[int] = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            cmd = (entry / "cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace")
+        except Exception:
+            continue
+        if "tray/float.py" in cmd:
+            found.append(int(entry.name))
+    return found
+
+
+def float_running() -> bool:
+    return bool(float_pids())
+
+
+def start_float() -> str | None:
+    if float_running():
+        return None
+    error = ensure_source()
+    if error:
+        return error
+    STATE.mkdir(parents=True, exist_ok=True)
+    write_float_layer(read_float_layer())
+    log = open(FLOAT_LOG, "ab")
+    env = os.environ.copy()
+    env["NV_FLOAT_URL"] = current_page()
+    env["NV_FLOAT_LAYER"] = read_float_layer()
+    proc = subprocess.Popen(
+        ["python3", str(FLOAT)],
+        cwd=str(ROOT),
+        stdout=log,
+        stderr=log,
+        env=env,
+        start_new_session=True,
+    )
+    FLOAT_PID.write_text(str(proc.pid), encoding="utf-8")
+    for _ in range(30):
+        if float_running():
+            return None
+        if proc.poll() is not None:
+            return "The floating skyline stopped right after starting."
+        time.sleep(0.1)
+    return "The floating skyline did not become ready."
+
+
+def stop_float() -> None:
+    for pid in float_pids():
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+    for _ in range(20):
+        if not float_pids():
+            break
+        time.sleep(0.1)
+    for pid in float_pids():
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    FLOAT_PID.unlink(missing_ok=True)
 
 
 def wallpaper_pids() -> list[int]:
