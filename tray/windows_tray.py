@@ -35,6 +35,7 @@ from remote_view import LinuxLink, load_connect, port_open, save_connect  # noqa
 ICON = ROOT / "tray" / "icon.png"
 SERVER = ROOT / "collector" / "server.py"
 WALLPAPER = ROOT / "tray" / "wallpaper_win.py"
+FLOAT = ROOT / "tray" / "float_win.py"
 STATE = state_dir()
 PID_FILE = STATE / "watcher.pid"
 LOG_FILE = STATE / "watcher.log"
@@ -42,6 +43,10 @@ LOCK_FILE = STATE / "tray.lock"
 WALLPAPER_PID = STATE / "wallpaper.pid"
 WALLPAPER_FLAG = STATE / "wallpaper.on"
 WALLPAPER_LOG = STATE / "wallpaper.log"
+FLOAT_PID = STATE / "float-window.pid"
+FLOAT_LOG = STATE / "float-window.log"
+FLOAT_PLACE = STATE / "float-window.json"
+FLOAT_LAYERS = (("normal", "Normal window"), ("above", "Above normal windows"), ("overlay", "Above everything"))
 MODE_FILE = STATE / "windows-mode.json"
 CONNECT_FILE = STATE / "linux-connect.json"
 AUTOSTART_LINK = (
@@ -350,6 +355,92 @@ def stop_wallpaper() -> None:
     WALLPAPER_FLAG.unlink(missing_ok=True)
 
 
+def read_float_place() -> dict:
+    data = {"layer": "above"}
+    try:
+        raw = json.loads(FLOAT_PLACE.read_text(encoding="utf-8"))
+    except Exception:
+        return data
+    if isinstance(raw, dict) and raw.get("layer") in dict(FLOAT_LAYERS):
+        data["layer"] = raw["layer"]
+    return data
+
+
+def write_float_layer(layer: str) -> None:
+    if layer not in dict(FLOAT_LAYERS):
+        layer = "above"
+    STATE.mkdir(parents=True, exist_ok=True)
+    current = {}
+    try:
+        raw = json.loads(FLOAT_PLACE.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            current = raw
+    except Exception:
+        current = {}
+    current["layer"] = layer
+    FLOAT_PLACE.write_text(json.dumps(current), encoding="utf-8")
+
+
+def our_float_pid() -> int:
+    pid = read_pid(FLOAT_PID)
+    if pid_alive(pid):
+        return pid
+    for item in matching_pids("float_win.py"):
+        if pid_alive(item):
+            FLOAT_PID.write_text(str(item), encoding="utf-8")
+            return item
+    return 0
+
+
+def float_running() -> bool:
+    return bool(our_float_pid())
+
+
+def start_float() -> str | None:
+    if float_running():
+        return None
+    error = ensure_source()
+    if error:
+        return error
+    STATE.mkdir(parents=True, exist_ok=True)
+    log = open(FLOAT_LOG, "ab")
+    env = os.environ.copy()
+    env["NV_FLOAT_URL"] = current_page() + "/"
+    proc = subprocess.Popen(
+        [python_exe(), str(FLOAT)],
+        cwd=str(ROOT),
+        stdout=log,
+        stderr=log,
+        env=env,
+        creationflags=CREATE_NO_WINDOW,
+    )
+    FLOAT_PID.write_text(str(proc.pid), encoding="utf-8")
+    for _ in range(40):
+        if float_running():
+            return None
+        if proc.poll() is not None:
+            return "The floating skyline stopped right after starting."
+        time.sleep(0.1)
+    return "The floating skyline did not become ready."
+
+
+def stop_float() -> None:
+    pids = set(matching_pids("float_win.py"))
+    pid = our_float_pid()
+    if pid:
+        pids.add(pid)
+    for item in pids:
+        stop_pid(item)
+    FLOAT_PID.unlink(missing_ok=True)
+
+
+def restart_float_if_open() -> None:
+    if not float_running():
+        return
+    stop_float()
+    start_float()
+
+
 def proxy_ready() -> bool:
     try:
         with urllib.request.urlopen(LINK.page + "/api/status", timeout=2) as response:
@@ -598,6 +689,16 @@ class SettingsWindow:
         ).pack(anchor="w")
         self.background_button = ttk.Button(self.body, text="Use as desktop background", command=self.on_background)
         self.background_button.pack(anchor="w", pady=6)
+        self._heading("Floating skyline")
+        ttk.Label(
+            self.body,
+            text="Open the skyline in a borderless window. Drag it to move it, and drag an edge to resize it. It stays open until you close it.",
+            wraplength=440,
+        ).pack(anchor="w")
+        self.float_layer = tk.StringVar(value=read_float_place()["layer"])
+        self._choices(FLOAT_LAYERS, self.float_layer, self.on_float_layer)
+        self.float_button = ttk.Button(self.body, text="Open floating skyline", command=self.on_float)
+        self.float_button.pack(anchor="w", pady=6)
         self.autostart = tk.BooleanVar(value=autostart_enabled())
         ttk.Checkbutton(
             self.body,
@@ -740,6 +841,8 @@ class SettingsWindow:
         else:
             self.time_box.pack_forget()
         self.background_button.configure(text="Stop desktop background" if wallpaper_running() else "Use as desktop background")
+        self.float_button.configure(text="Close floating skyline" if float_running() else "Open floating skyline")
+        self.float_layer.set(read_float_place()["layer"])
         self.autostart.set(autostart_enabled())
         self.linux_status.configure(text=LINK.status_text())
         self.mode.set(read_mode())
@@ -778,6 +881,7 @@ class SettingsWindow:
                     self.tray.notify("Could not use desktop background", background_error)
             if self.mode.get() == "public":
                 webbrowser.open(current_page())
+        restart_float_if_open()
         self.refresh_choices()
         self.tray.refresh()
 
@@ -798,6 +902,7 @@ class SettingsWindow:
                 background_error = start_wallpaper()
                 if background_error:
                     self.tray.notify("Could not use desktop background", background_error)
+        restart_float_if_open()
         self.refresh_choices()
         self.tray.refresh()
 
@@ -834,6 +939,7 @@ class SettingsWindow:
             background_error = start_wallpaper()
             if background_error:
                 self.tray.notify("Could not use desktop background", background_error)
+        restart_float_if_open()
         if open_page:
             webbrowser.open(current_page())
 
@@ -914,6 +1020,20 @@ class SettingsWindow:
             self.tray.notify("Could not save", "Start or connect, then try Settings again.")
             return
         self.time_note.configure(text="Each scheme needs a start and end, like 06:00. A range can cross midnight.")
+
+    def on_float_layer(self) -> None:
+        write_float_layer(self.float_layer.get())
+
+    def on_float(self) -> None:
+        if float_running():
+            stop_float()
+            self.refresh_choices()
+            return
+        write_float_layer(self.float_layer.get())
+        error = start_float()
+        if error:
+            self.tray.notify("Could not open floating skyline", error)
+        self.refresh_choices()
 
     def on_background(self) -> None:
         if wallpaper_running():
@@ -1052,6 +1172,7 @@ class TrayApp:
 
     def on_quit(self, _icon=None, _item=None) -> None:
         stop_wallpaper()
+        stop_float()
         LINK.stop()
         self.icon.stop()
         self.root.after(0, self.root.destroy)
