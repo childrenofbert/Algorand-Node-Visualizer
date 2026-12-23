@@ -984,7 +984,12 @@
       boatX = dest;
       boatReady = true;
     } else {
-      boatX += (dest - boatX) * Math.min(1, dt * 0.35);
+      const gap = dest - boatX;
+      const follow = gap * Math.min(1, dt * 0.35);
+      const span = Math.max(1, w - margin * 2);
+      const maxSpeed = gap < 0 ? Math.max(42, span / 18) : Math.max(80, span / 9);
+      const maxStep = maxSpeed * dt;
+      boatX += Math.max(-maxStep, Math.min(maxStep, follow));
     }
     const sinking = typeof noBlock === "number" && noBlock <= 0;
     boatSink += ((sinking ? 1 : 0) - boatSink) * Math.min(1, dt * (sinking ? 0.55 : 1.4));
@@ -1076,7 +1081,7 @@
     }
   }
 
-  function drawPixelBoat(boat) {
+  function drawPixelBoat(boat, layer) {
     const x = Math.round(boat.x / pixel);
     const y = Math.round(boat.y / pixel);
     const width = PIXEL_BOAT_SPRITE[0].length;
@@ -1084,15 +1089,20 @@
     const oy = y - 21;
     pctx.save();
     pctx.globalAlpha = boat.alpha;
-    paintPixelBoatSprite(ox, oy, PIXEL_BOAT_COLORS, false, false);
-    if (reflectionLevel !== "off") {
-      pctx.globalAlpha = boat.alpha * (reflectionLevel === "soft" ? 0.34 : 0.55);
-      paintPixelBoatSprite(ox, y + 6, PIXEL_BOAT_REFLECT, true, reflectionLevel === "full");
+    if (layer !== "body") {
+      if (reflectionLevel !== "off") {
+        pctx.globalAlpha = boat.alpha * (reflectionLevel === "soft" ? 0.34 : 0.55);
+        paintPixelBoatSprite(ox, y + 6, PIXEL_BOAT_REFLECT, true, reflectionLevel === "full");
+      }
     }
-    if (boat.sink > 0.15) {
-      pctx.globalAlpha = 0.45 * boat.sink;
-      for (let i = 0; i < 5; i += 1) {
-        rect(x - 6 + i * 3, y + 7 + ((boat.t * 8 + i) % 4), 1, 1, look().boatSplash);
+    if (layer !== "reflection") {
+      pctx.globalAlpha = boat.alpha;
+      paintPixelBoatSprite(ox, oy, PIXEL_BOAT_COLORS, false, false);
+      if (boat.sink > 0.15) {
+        pctx.globalAlpha = 0.45 * boat.sink;
+        for (let i = 0; i < 5; i += 1) {
+          rect(x - 6 + i * 3, y + 7 + ((boat.t * 8 + i) % 4), 1, 1, look().boatSplash);
+        }
       }
     }
     pctx.restore();
@@ -1181,7 +1191,7 @@
     for (const box of boxes) drawVoxelBoatBox(box, a, mirror);
   }
 
-  function drawVoxelBoat(boat) {
+  function drawVoxelBoat(boat, layer) {
     const size = 1.5;
     const a = Math.max(7, (isoA || 28) * 0.22) * boat.scale * size;
     const ox = boat.x - 2.7 * a;
@@ -1190,7 +1200,7 @@
     ctx.globalAlpha = boat.alpha;
     ctx.translate(ox, oy);
     if (boat.sink > 0.05) ctx.rotate(boat.sink * 0.4);
-    if (reflectionLevel !== "off") {
+    if (layer !== "body" && reflectionLevel !== "off") {
       ctx.save();
       ctx.globalAlpha = boat.alpha * (reflectionLevel === "soft" ? 0.32 : 0.5);
       const wobble = reflectionLevel === "full" ? Math.sin(boat.t * 1.7) * 1.4 : 0;
@@ -1198,10 +1208,10 @@
       drawVoxelBoatShape(a, true);
       ctx.restore();
     }
-    drawVoxelBoatShape(a, false);
+    if (layer !== "reflection") drawVoxelBoatShape(a, false);
     ctx.restore();
 
-    if (boat.sink > 0.15) {
+    if (layer !== "reflection" && boat.sink > 0.15) {
       ctx.save();
       ctx.globalAlpha = 0.4 * boat.sink;
       ctx.fillStyle = look().boatSplash;
@@ -1259,36 +1269,38 @@
     ctx.fill();
   }
 
-  function drawDefaultBoat(boat) {
+  function drawDefaultBoat(boat, layer) {
     ctx.save();
     ctx.globalAlpha = boat.alpha;
     ctx.translate(boat.x, boat.y);
     ctx.scale(boat.scale, boat.scale);
     if (boat.sink > 0.05) ctx.rotate(boat.sink * 0.55);
 
-    ctx.fillStyle = look().boatShadow;
-    ctx.beginPath();
-    ctx.ellipse(0, 14, 22, 3.2, 0, 0, Math.PI * 2);
-    ctx.fill();
-
-    if (reflectionLevel !== "off") {
-      ctx.save();
+    if (layer !== "body") {
+      ctx.fillStyle = look().boatShadow;
       ctx.beginPath();
-      ctx.rect(-40, 13, 80, 62);
-      ctx.clip();
-      ctx.globalAlpha = boat.alpha * (reflectionLevel === "soft" ? 0.34 : 0.52);
-      const wobble = reflectionLevel === "full" ? Math.sin(boat.t * 1.7) * 1.2 : 0;
-      ctx.translate(wobble, 13);
-      ctx.scale(1, reflectionLevel === "soft" ? -0.9 : -1.15);
-      ctx.translate(0, -13);
-      drawDefaultNightSail(true);
-      ctx.restore();
+      ctx.ellipse(0, 14, 22, 3.2, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (reflectionLevel !== "off") {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(-40, 13, 80, 62);
+        ctx.clip();
+        ctx.globalAlpha = boat.alpha * (reflectionLevel === "soft" ? 0.34 : 0.52);
+        const wobble = reflectionLevel === "full" ? Math.sin(boat.t * 1.7) * 1.2 : 0;
+        ctx.translate(wobble, 13);
+        ctx.scale(1, reflectionLevel === "soft" ? -0.9 : -1.15);
+        ctx.translate(0, -13);
+        drawDefaultNightSail(true);
+        ctx.restore();
+      }
     }
 
-    drawDefaultNightSail(false);
+    if (layer !== "reflection") drawDefaultNightSail(false);
     ctx.restore();
 
-    if (boat.sink > 0.15) {
+    if (layer !== "reflection" && boat.sink > 0.15) {
       ctx.save();
       ctx.globalAlpha = 0.35 * boat.sink;
       ctx.strokeStyle = look().boatSplash;
@@ -1303,13 +1315,12 @@
     }
   }
 
-  function drawBoat(dt) {
-    const boat = boatPose(dt);
+  function drawBoat(boat, layer) {
     if (!boat) return;
-    if (style === "pixel") drawPixelBoat(boat);
-    else if (style === "voxel") drawVoxelBoat(boat);
-    else if (style === "paper" && window.NodePaper) NodePaper.drawBoat(ctx, boat);
-    else drawDefaultBoat(boat);
+    if (style === "pixel") drawPixelBoat(boat, layer);
+    else if (style === "voxel") drawVoxelBoat(boat, layer);
+    else if (style === "paper" && window.NodePaper) NodePaper.drawBoat(ctx, boat, layer);
+    else drawDefaultBoat(boat, layer);
   }
 
   function pixelCelestial() {
@@ -1954,7 +1965,7 @@
     const band = waterBand();
     const margin = Math.max(18, 22 * duckScale());
     return {
-      left: innerWidth * 0.46,
+      left: margin,
       right: innerWidth - margin,
       top: band.top + Math.max(10, band.depth * 0.12),
       bottom: band.bottom - Math.max(14, band.depth * 0.08),
@@ -2093,24 +2104,22 @@
   function separateDuckFromBoat(duck, bounds) {
     if (!boatReady) return;
     const hull = boatHullKeepOut(bounds);
-    if (!duckHitsHull(duck.x, duck.y, hull, 1)) return;
-    const spots = duckAroundSpots(hull, bounds);
-    let best = null;
-    let bestDist = Infinity;
-    for (const spot of spots) {
-      const sameSide = (duck.y - hull.y) * (spot.y - hull.y) >= 0 || Math.abs(duck.x - hull.x) > hull.rx;
-      const dist = Math.hypot(spot.x - duck.x, spot.y - duck.y) + (sameSide ? 0 : 80);
-      if (dist < bestDist) {
-        best = spot;
-        bestDist = dist;
-      }
-    }
-    if (!best) return;
-    duck.x += (best.x - duck.x) * 0.4;
-    duck.y += (best.y - duck.y) * 0.4;
-    if (duckHitsHull(duck.x, duck.y, hull, 1)) {
-      duck.x = best.x;
-      duck.y = best.y;
+    const rx = hull.rx + 1;
+    const ry = hull.ry + 1;
+    let dx = duck.x - hull.x;
+    let dy = duck.y - hull.y;
+    if (dx === 0 && dy === 0) dy = 1;
+    const nx = dx / rx;
+    const ny = dy / ry;
+    const depth = Math.hypot(nx, ny);
+    if (depth >= 1) return;
+    const push = (1 - depth) * 0.5;
+    duck.x += (nx / depth) * push * rx;
+    duck.y += (ny / depth) * push * ry * 0.7;
+    const inward = duck.vx * nx + duck.vy * ny;
+    if (inward < 0) {
+      duck.vx -= nx * inward * 0.65;
+      duck.vy -= ny * inward * 0.65;
     }
   }
 
@@ -2466,8 +2475,10 @@
   }
 
   function drawOverlays(dt) {
+    const boat = boatPose(dt);
+    drawBoat(boat, "reflection");
     drawDucks(dt);
-    drawBoat(dt);
+    drawBoat(boat, "body");
     drawWinPlane();
   }
 

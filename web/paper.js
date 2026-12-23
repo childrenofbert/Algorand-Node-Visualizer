@@ -19,11 +19,13 @@
       idle: "#1e1814",
       water: ["#122438", "#0a1624"],
       wave: ["#1c364c", "#c4b090"],
+      ocean: ["#1d4d6c", "#14364e", "#0d2436", "#8ec4d8", "#e7f3f8"],
       shore: "#cbb898",
       moon: ["#f6edd8", "#e4d3b4"],
       sunFace: ["#f3c98a", "#e0a45c"],
       star: "#f7f0e2",
-      boat: ["#f4ead6", "#c4513e", "#3d6d88"],
+      boat: ["#a56a3a", "#c4513e", "#3d6d88"],
+      boatWood: "#7a4a2c",
       duck: ["#f7f1e4", "#eadcc8", "#e08a32"],
       mallard: ["#e0a03a", "#1f7a45", "#e2b23a"],
       banner: "#f6ead4",
@@ -48,11 +50,13 @@
       idle: "#8a6558",
       water: ["#e0c0b4", "#c9a49a"],
       wave: ["#f0d8cc", "#fff6ee"],
+      ocean: ["#8ebfd0", "#6aa3b8", "#4e879c", "#f3e2d2", "#fff8f2"],
       shore: "#f6e6d2",
       moon: ["#f7efe0", "#eadcc4"],
       sunFace: ["#f6d08a", "#efb86a"],
       star: "#fff8ee",
-      boat: ["#fff6ea", "#d4654e", "#4d7c96"],
+      boat: ["#c4894a", "#d4654e", "#4d7c96"],
+      boatWood: "#8a542c",
       duck: ["#fffaf2", "#f0e6d6", "#e08a32"],
       mallard: ["#e0a03a", "#1f7a45", "#e2b23a"],
       banner: "#fff6ea",
@@ -77,11 +81,13 @@
       idle: "#8a7864",
       water: ["#7eafc4", "#5e93aa"],
       wave: ["#d7e8ee", "#f4f7f6"],
+      ocean: ["#7eb8d0", "#5a9cb8", "#3f7f9c", "#d7eef4", "#f7fcfd"],
       shore: "#f3e6d0",
       moon: ["#f7f1e4", "#e6dcc8"],
       sunFace: ["#f6d56a", "#efc04a"],
       star: "#ffffff",
-      boat: ["#fff8ee", "#d4654e", "#3d7390"],
+      boat: ["#c9924c", "#d4654e", "#3d7390"],
+      boatWood: "#8d5a30",
       duck: ["#fffaf2", "#f0e6d6", "#e08a32"],
       mallard: ["#e0a03a", "#1f7a45", "#e2b23a"],
       banner: "#fff8ee",
@@ -106,11 +112,13 @@
       idle: "#4a302c",
       water: ["#4a3a58", "#2c2438"],
       wave: ["#6a5470", "#e0c4a8"],
+      ocean: ["#3d6280", "#2c4a64", "#1d3348", "#e0b898", "#f6e6d4"],
       shore: "#e8ccb0",
       moon: ["#f4ead2", "#e2d3b4"],
       sunFace: ["#f6c45c", "#ef9a42"],
       star: "#f6efe2",
-      boat: ["#f6ead6", "#c4513e", "#3d647c"],
+      boat: ["#a86a3c", "#c4513e", "#3d647c"],
+      boatWood: "#7a4528",
       duck: ["#f7f1e4", "#eadcc8", "#e08a32"],
       mallard: ["#e0a03a", "#1f7a45", "#e2b23a"],
       banner: "#f6ead4",
@@ -559,7 +567,10 @@
   let plate = null;
   let reflections = "full";
 
-  function drawWater(ctx, t, reflections, source) {
+  // "cut" is the new paper water. Set this to "reflective" to put the saved glassy water back.
+  const paperWaterLook = "cut";
+
+  function drawReflectiveWater(ctx, t, reflections, source) {
     const tone = palette();
     const depth = height - ground;
     const wash = ctx.createLinearGradient(0, ground, 0, height);
@@ -600,6 +611,82 @@
     ctx.globalAlpha = 1;
   }
 
+  function paperWaveY(x, base, amp, freq, phase) {
+    return base
+      + Math.sin(x * freq + phase) * amp
+      + Math.sin(x * freq * 0.53 + phase * 1.4) * amp * 0.38;
+  }
+
+  function drawPaperWater(ctx, t) {
+    const tone = palette();
+    const ocean = tone.ocean || tone.water;
+    const depth = height - ground;
+    ctx.fillStyle = ocean[2] || ocean[1];
+    ctx.fillRect(0, ground, width, depth);
+
+    const layers = [
+      { y: 0.08, amp: 3.2, freq: 0.012, speed: 0.14, fill: ocean[0], foam: ocean[3] },
+      { y: 0.28, amp: 4.4, freq: 0.015, speed: -0.18, fill: ocean[1], foam: ocean[4] || ocean[3] },
+      { y: 0.5, amp: 5.6, freq: 0.013, speed: 0.22, fill: ocean[2] || ocean[1], foam: ocean[3] },
+      { y: 0.74, amp: 6.4, freq: 0.016, speed: -0.16, fill: ocean[1], foam: ocean[4] || ocean[3] },
+    ];
+    for (let i = 0; i < layers.length; i += 1) {
+      const layer = layers[i];
+      const base = ground + depth * layer.y;
+      const phase = t * layer.speed + i * 1.7;
+      ctx.beginPath();
+      ctx.moveTo(0, height);
+      ctx.lineTo(0, paperWaveY(0, base, layer.amp, layer.freq, phase));
+      for (let x = 0; x <= width + 12; x += 12) {
+        ctx.lineTo(x, paperWaveY(x, base, layer.amp, layer.freq, phase));
+      }
+      ctx.lineTo(width, height);
+      ctx.closePath();
+      ctx.fillStyle = tone.shade;
+      ctx.save();
+      ctx.translate(0, 3);
+      ctx.fill();
+      ctx.restore();
+      ctx.fillStyle = layer.fill;
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.moveTo(0, paperWaveY(0, base, layer.amp, layer.freq, phase));
+      for (let x = 0; x <= width + 12; x += 12) {
+        ctx.lineTo(x, paperWaveY(x, base, layer.amp, layer.freq, phase));
+      }
+      ctx.strokeStyle = layer.foam;
+      ctx.lineWidth = i === layers.length - 1 ? 2.4 : 1.8;
+      ctx.globalAlpha = 0.85;
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+
+      for (let n = 0; n < 7; n += 1) {
+        const x = ((n * 173 + t * (7 + i * 2) + i * 40) % (width + 40)) - 20;
+        const y = paperWaveY(x, base, layer.amp, layer.freq, phase) + 7 + (n % 3);
+        ctx.fillStyle = layer.foam;
+        ctx.globalAlpha = 0.55;
+        ctx.beginPath();
+        ctx.ellipse(x, y, 10 + (n % 3) * 3, 1.6, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    paintFibre(ctx, 0, ground, width, depth, 0.3);
+    ctx.fillStyle = tone.shore;
+    ctx.fillRect(0, ground, width, 3);
+    ctx.fillStyle = tone.edge;
+    ctx.globalAlpha = 0.3;
+    ctx.fillRect(0, ground + 3, width, 1);
+    ctx.globalAlpha = 1;
+  }
+
+  function drawWater(ctx, t, reflections, source) {
+    if (paperWaterLook === "reflective") drawReflectiveWater(ctx, t, reflections, source);
+    else drawPaperWater(ctx, t);
+  }
+
   function launch(kind) {
     const pool = near.length ? near : mid;
     const roof = pool[Math.floor(Math.random() * (pool.length || 1))];
@@ -619,7 +706,7 @@
   function burst(x, y, count, colors) {
     for (let i = 0; i < count; i += 1) {
       const ang = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.4;
-      const mag = 40 + Math.random() * 90;
+      const mag = 26 + Math.random() * 58;
       scraps.push({
         x,
         y,
@@ -627,8 +714,8 @@
         vy: Math.sin(ang) * mag,
         rot: Math.random() * Math.PI,
         spin: (Math.random() - 0.5) * 6,
-        w: 6 + Math.random() * 7,
-        h: 4 + Math.random() * 4,
+        w: 3.4 + Math.random() * 3.6,
+        h: 2.2 + Math.random() * 2.2,
         color: colors[i % colors.length],
         age: 0,
         life: 1.2 + Math.random() * 0.8,
@@ -681,7 +768,7 @@
       ctx.rotate(bit.rot);
       ctx.globalAlpha = Math.max(0, 1 - bit.age / bit.life);
       ctx.fillStyle = tone.shade;
-      ctx.fillRect(-bit.w / 2 + 1.5, -bit.h / 2 + 1.5, bit.w, bit.h);
+      ctx.fillRect(-bit.w / 2 + 1, -bit.h / 2 + 1, bit.w, bit.h);
       ctx.fillStyle = bit.color;
       ctx.fillRect(-bit.w / 2, -bit.h / 2, bit.w, bit.h);
       ctx.strokeStyle = tone.edge;
@@ -845,7 +932,20 @@
       ctx.lineTo(-13, 0);
       ctx.closePath();
     };
-    paperPiece(ctx, hull, mirror ? tone.side : tone.boat[0], tone);
+    paperPiece(ctx, hull, mirror ? (tone.boatWood || tone.side) : tone.boat[0], tone);
+    ctx.save();
+    hull();
+    ctx.clip();
+    ctx.strokeStyle = mirror ? "rgba(48, 24, 12, 0.4)" : "rgba(92, 48, 22, 0.38)";
+    ctx.lineWidth = 1;
+    for (let y = 4.2; y <= 12; y += 2.3) {
+      ctx.beginPath();
+      ctx.moveTo(-18, y);
+      ctx.quadraticCurveTo(-4, y + 0.7, 8, y - 0.3);
+      ctx.quadraticCurveTo(14, y - 0.6, 18, y + 0.2);
+      ctx.stroke();
+    }
+    ctx.restore();
     ctx.strokeStyle = tone.edge;
     ctx.lineWidth = 1.6;
     ctx.beginPath();
@@ -856,31 +956,33 @@
     paperPiece(ctx, jib, mirror ? tone.side : tone.boat[2], tone);
   }
 
-  function drawBoat(ctx, boat) {
+  function drawBoat(ctx, boat, layer) {
     const tone = palette();
     ctx.save();
     ctx.globalAlpha = boat.alpha;
     ctx.translate(boat.x, boat.y);
     ctx.scale(boat.scale * 1.35, boat.scale * 1.35);
     if (boat.sink > 0.05) ctx.rotate(boat.sink * 0.5);
-    ctx.fillStyle = tone.shade;
-    ctx.beginPath();
-    ctx.ellipse(2, 15, 22, 3.2, 0, 0, Math.PI * 2);
-    ctx.fill();
-    if (reflections !== "off") {
-      ctx.save();
+    if (layer !== "body") {
+      ctx.fillStyle = tone.shade;
       ctx.beginPath();
-      ctx.rect(-36, 13, 72, 42);
-      ctx.clip();
-      ctx.globalAlpha = boat.alpha * (reflections === "soft" ? 0.26 : 0.42);
-      const wobble = reflections === "full" ? Math.sin(boat.t * 1.7) * 1.1 : 0;
-      ctx.translate(wobble, 13);
-      ctx.scale(1, -0.7);
-      ctx.translate(0, -13);
-      paperSail(ctx, tone, true);
-      ctx.restore();
+      ctx.ellipse(2, 15, 22, 3.2, 0, 0, Math.PI * 2);
+      ctx.fill();
+      if (paperWaterLook === "reflective" && reflections !== "off") {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(-36, 13, 72, 42);
+        ctx.clip();
+        ctx.globalAlpha = boat.alpha * (reflections === "soft" ? 0.26 : 0.42);
+        const wobble = reflections === "full" ? Math.sin(boat.t * 1.7) * 1.1 : 0;
+        ctx.translate(wobble, 13);
+        ctx.scale(1, -0.7);
+        ctx.translate(0, -13);
+        paperSail(ctx, tone, true);
+        ctx.restore();
+      }
     }
-    paperSail(ctx, tone, false);
+    if (layer !== "reflection") paperSail(ctx, tone, false);
     ctx.restore();
   }
 
@@ -949,7 +1051,7 @@
     ctx.save();
     ctx.translate(duck.x, duck.y);
     ctx.scale((front ? 1 : duck.face) * scale * 0.62, scale * 0.62);
-    if (reflections !== "off") {
+    if (paperWaterLook === "reflective" && reflections !== "off") {
       ctx.save();
       ctx.beginPath();
       ctx.rect(-28, 11, 56, 28);
