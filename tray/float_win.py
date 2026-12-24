@@ -66,6 +66,10 @@ _RESIZE = None
 _RESIZE_LOCK = threading.Lock()
 
 user32.FindWindowW.restype = wintypes.HWND
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
 
 
 class RECT(ctypes.Structure):
@@ -173,6 +177,74 @@ def write_place(data: dict) -> None:
     current = read_place()
     current.update(data)
     PLACE_FILE.write_text(json.dumps(current), encoding="utf-8")
+
+
+def dpi_scale() -> float:
+    try:
+        dpi = int(user32.GetDpiForSystem())
+    except Exception:
+        dpi = 96
+    return max(dpi, 96) / 96.0
+
+
+def screen_bounds() -> tuple[int, int, int, int]:
+    left = int(user32.GetSystemMetrics(SM_XVIRTUALSCREEN))
+    top = int(user32.GetSystemMetrics(SM_YVIRTUALSCREEN))
+    width = int(user32.GetSystemMetrics(SM_CXVIRTUALSCREEN))
+    height = int(user32.GetSystemMetrics(SM_CYVIRTUALSCREEN))
+    return left, top, left + width, top + height
+
+
+def fit_place(place: dict) -> dict:
+    left, top, right, bottom = screen_bounds()
+    fitted = dict(place)
+    fitted["width"] = min(max(MIN_WIDTH, int(fitted["width"])), max(MIN_WIDTH, right - left - 40))
+    fitted["height"] = min(max(MIN_HEIGHT, int(fitted["height"])), max(MIN_HEIGHT, bottom - top - 40))
+    visible_w = min(fitted["x"] + fitted["width"], right) - max(fitted["x"], left)
+    visible_h = min(fitted["y"] + fitted["height"], bottom) - max(fitted["y"], top)
+    if visible_w < 80 or visible_h < 40:
+        fitted["x"] = left + 80
+        fitted["y"] = top + 60
+    if fitted["x"] + fitted["width"] > right:
+        fitted["x"] = max(left, right - fitted["width"])
+    if fitted["y"] + fitted["height"] > bottom:
+        fitted["y"] = max(top, bottom - fitted["height"])
+    fitted["x"] = min(max(fitted["x"], left), right - 80)
+    fitted["y"] = min(max(fitted["y"], top), bottom - 40)
+    return fitted
+
+
+def ensure_on_screen(hwnd: int) -> None:
+    if not hwnd:
+        return
+    area = RECT()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(area)):
+        return
+    place = fit_place(
+        {
+            "x": area.left,
+            "y": area.top,
+            "width": area.right - area.left,
+            "height": area.bottom - area.top,
+            "layer": read_place()["layer"],
+        }
+    )
+    if (place["x"], place["y"], place["width"], place["height"]) != (
+        area.left,
+        area.top,
+        area.right - area.left,
+        area.bottom - area.top,
+    ):
+        user32.SetWindowPos(
+            hwnd,
+            0,
+            place["x"],
+            place["y"],
+            place["width"],
+            place["height"],
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )
+        save_geometry(hwnd)
 
 
 def window_handle(window) -> int:
@@ -356,18 +428,24 @@ def main() -> None:
     import webview
 
     try:
+        user32.SetProcessDPIAware()
+    except Exception:
+        pass
+    try:
         shell32.SetCurrentProcessExplicitAppUserModelID("NodeVisualizer.FloatingSkyline")
     except Exception as exc:
         log(f"Could not set the taskbar identity: {exc}")
 
-    place = read_place()
+    place = fit_place(read_place())
+    write_place(place)
+    scale = dpi_scale()
     window = webview.create_window(
         "Node Visualizer",
         PAGE,
-        width=place["width"],
-        height=place["height"],
-        x=place["x"],
-        y=place["y"],
+        width=max(MIN_WIDTH, int(round(place["width"] / scale))),
+        height=max(MIN_HEIGHT, int(round(place["height"] / scale))),
+        x=int(round(place["x"] / scale)),
+        y=int(round(place["y"] / scale)),
         frameless=True,
         easy_drag=True,
         resizable=True,
@@ -412,6 +490,7 @@ def main() -> None:
             time.sleep(0.1)
         _HWND = hwnd
         keep_borderless(hwnd)
+        ensure_on_screen(hwnd)
         apply_layer(hwnd, read_place()["layer"])
         threading.Thread(target=watch, daemon=True).start()
         log(f"Opened floating skyline {PAGE}")
